@@ -18,6 +18,7 @@ concurrency:
 jobs:
   run-scraper:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: 1. 检出代码
@@ -26,7 +27,7 @@ jobs:
       - name: 2. 配置 Python 环境
         uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
           cache: pip
           cache-dependency-path: requirements.txt
 
@@ -35,7 +36,8 @@ jobs:
 
       - name: 4. 运行爬虫脚本
         id: scrape
-        # 退出码：0 全部成功；1 有来源降级但页面已用上次成功值补齐；2 无法生成页面
+        # 退出码：0 全部成功；1 有来源降级但页面已用上次成功值补齐；
+        # 2 无法生成页面；3 程序未预期异常
         # 用 set +e 记录退出码，先让页面尽量发布出去，最后再由任务状态体现失败
         run: |
           set +e
@@ -46,14 +48,17 @@ jobs:
 
       - name: 5. 提交并推送更新
         # 即使有来源降级也要推送：页面已经是「新旧混合」的最佳结果
+        # 只有 0/1 才提交；2 没有新页面可发，3 可能留下半成品，都不能提交
+        if: steps.scrape.outputs.exit_code == '0' || steps.scrape.outputs.exit_code == '1'
         run: |
           set -euo pipefail
           git config --global user.name "GitHub Actions Bot"
           git config --global user.email "actions@github.com"
 
+          # 无实质变化时脚本会复用旧时间戳，因此这里通常不会产生空提交
           git add index.html sources-last-good.json
           if git diff --cached --quiet; then
-            echo "index.html 无变化，跳过提交"
+            echo "页面与状态均无变化，跳过提交"
             exit 0
           fi
           git commit -m "Auto-update: 同步应用最新版本"
@@ -79,16 +84,17 @@ jobs:
           else:
               sources = data.get("sources", [])
               broken = [s for s in sources if not s.get("ok")]
-              stale = [s for s in sources if s.get("ok") and s.get("stale")]
+              stale = [s for s in sources if s.get("stale")]
               fresh = [s for s in sources if s.get("ok") and not s.get("stale")]
 
               if not broken:
                   lines.append(f"全部 {len(sources)} 个来源抓取成功。")
               elif data.get("published") and not fresh:
-                  # 最容易被误读的情况：提交是绿的，但页面里全是上一轮的数据
+                  # 最容易被误读的情况：页面已生成，但内容全是上一轮的数据
                   lines.append(
-                      f"**页面虽然已提交，但 {len(sources)} 个来源本轮全部抓取失败，"
-                      f"内容全部是上一次成功值，没有任何新数据。**"
+                      f"**注意：{len(sources)} 个来源本轮全部抓取失败，没有任何新数据；"
+                      f"页面内容全部是上一次成功值。只有页面或状态文件相比仓库确有变化时，"
+                      f"才会产生新提交。**"
                   )
                   lines.append("")
                   lines.append("| 来源 | 耗时 | 情况 |")
@@ -99,7 +105,7 @@ jobs:
                       lines.append(f"| {item.get('name')} | {ms / 1000:.1f}s | {message} |")
               else:
                   if data.get("published"):
-                      lines.append(f"页面已发布，其中 {len(stale)} 个来源沿用上次成功值。")
+                      lines.append(f"页面已生成，其中 {len(stale)} 个来源沿用上次成功值；只有内容确有变化时才会提交。")
                   else:
                       lines.append("页面未更新：没有可用来源，也没有可沿用的历史值。")
                   lines.append("")
@@ -118,6 +124,6 @@ jobs:
 
           code="${{ steps.scrape.outputs.exit_code }}"
           if [ "$code" != "0" ]; then
-            echo "::warning::本次有来源抓取失败（退出码 $code），详情见上方摘要"
+            echo "::warning::抓取任务未完全成功（退出码 $code），详情见上方摘要"
             exit 1
           fi

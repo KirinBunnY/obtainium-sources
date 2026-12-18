@@ -6,3 +6,8 @@ __pycache__/
 build/
 # 每轮运行覆盖的结果快照，只用于 CI 摘要，不需要入库
 sources-status.json
+# 本地 APK 包与以下划线开头的临时下载/调研草稿，不入库
+*.apk
+*.apks
+*.xapk
+_*

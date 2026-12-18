@@ -2,12 +2,18 @@
 
 设计要点（改动见 README 的「版本策略」一节）：
 
-- 网络层统一走一个共享 Session，重试交给 urllib3 的 Retry 策略，超时与
-  退避不再手写，避免「重试两次叠加」和错误信息被覆盖。
-- 每个来源都有总预算，单个来源卡住不会拖慢整轮。
+- 每个抓取线程使用独立的 requests.Session；网络等待期间不持锁，也不跨线程
+  共享可变 Session 状态。
+- 重试与退避由 get_with_retry 的循环统一负责（Session 不开启 urllib3 自动
+  重试）；每次尝试前检查本轮总预算，并按剩余时间收紧请求超时。
+- 每个来源都有独立截止时间；整轮预算耗尽后 fetch_all 不再等待仍在运行的
+  工作线程，单个来源卡住不会拖慢整轮。
+- 抓取成功但版本、链接、参考标识和日期都没变时，沿用原来的抓取时间；
+  状态文件的 updated_at 也只在内容变化时刷新，避免纯时间戳的每日提交。
 - 页面按「尽力而为」发布：某个来源失败时，沿用上一次成功抓到的值并在页面
   上标注，而不是让九个应用一起停在旧版本。
-- 退出码区分故障等级：0 全部成功，1 有来源降级但页面已更新，2 无法生成页面。
+- 退出码区分故障等级：0 全部成功，1 有来源降级但页面已更新，2 无法生成页面，
+  3 表示命令行遇到未预期异常（编排层据此避免提交可能不完整的结果）。
 - 本地运行时默认只打印结果，不写文件；加 --write 或运行在 GitHub Actions
   中才写入输出文件。
 """
@@ -25,8 +31,8 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
@@ -35,9 +41,7 @@ from typing import Callable, Mapping, Sequence
 from urllib.parse import urlencode
 
 import requests
-import urllib3
 from requests.adapters import HTTPAdapter
-from urllib3.exceptions import InsecureRequestWarning
 from urllib3.util.retry import Retry
 
 USER_AGENT = (
@@ -53,6 +57,8 @@ DEFAULT_JOBS = 8
 # 预算只用于兜住「真的卡死」，必须明显高于最慢的正常运行。
 DEFAULT_BUDGET = 180
 MAX_BUDGET = 600
+# 主抓取完成后再独立给官方公告补抓的预算，避免拖长整轮等待。
+ANNOUNCEMENT_BUDGET = 30
 BACKOFF_BASE = 1.5
 BACKOFF_MAX = 8
 RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -65,6 +71,8 @@ DEFAULT_STATUS = "sources-status.json"
 EXIT_OK = 0
 EXIT_DEGRADED = 1
 EXIT_FAILED = 2
+# 3 只用于命令行入口捕获到未预期的异常，和正常的「降级」退出码 1 区分开。
+EXIT_ERROR = 3
 
 CACHE_DIRS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
 
@@ -95,7 +103,8 @@ PAGE_LINE_PATTERN = re.compile(
     r"\s*\((?P<reference_label>[^:：]*)[:：]\s*(?P<reference>[^)]*)\)"
     r"(?:\s*发行[:：]\s*(?P<released_at>\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?))?"
     r"(?:\s*构建[:：]\s*(?P<built_at>\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?))?"
-    r"(?P<stale>[^<]*)</p>",
+    # 降级行末尾会带一个 <span class="stale">…</span>；旧页面也可能没有该标记。
+    r"(?P<stale>(?:\s*<span class=\"stale\">[^<]*</span>)?[^<]*)</p>",
     re.DOTALL,
 )
 PAGE_SOURCE_PATTERN = re.compile(r'<p\b[^>]*data-source="(?P<source>[^"]*)"[^>]*>')
@@ -255,9 +264,9 @@ CHELPER_CHANGELOG_URL = "https://www.yanceymc.cn/api/chelper/CHANGELOG.md"
 CHELPER_RELEASE_NOTES_URL = "https://www.yanceymc.cn/chelper_doc/chelper-release-notes"
 CHELPER_DOWNLOAD_URL = "https://www.yanceymc.cn/api/chelper/CHelper-latest.apk"
 
-VERSION_IN_MARKDOWN = re.compile(r"^[vV]?(\d+\.\d+\.\d+)", re.MULTILINE)
-CHELPER_DATE_IN_MARKDOWN = re.compile(
-    r"^[vV]?\d+\.\d+\.\d+\s+(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})",
+CHELPER_VERSION_LINE = re.compile(
+    r"^[vV]?(?P<version>\d+\.\d+\.\d+)"
+    r"(?:[ \t]+(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2}))?",
     re.MULTILINE,
 )
 VERSION_IN_HEADING = re.compile(r"<h[1-3][^>]*>\s*[vV]?(\d+\.\d+\.\d+)")
@@ -269,29 +278,36 @@ def empty_state() -> dict:
     return {"_version": 2, "updated_at": "", "entries": {}}
 
 
-class LockedSession(requests.Session):
-    """对 requests.Session 加锁，使其可以安全地被多个抓取线程共享。
+class ThreadLocalSession:
+    """按线程懒创建一个独立的 requests.Session。
 
-    实测并发调用未加锁的 Session 会间歇性丢掉请求（requests 限制每 10 个
-    请求做一次连接回收，那一步不是线程安全的），所以这里用可重入锁把
-    request/send 串行化。串行化只影响「发出请求」这一小段，网络等待期间
-    不持锁，因此九个来源依然并发。
+    requests.Session 及其 urllib3 连接池不保证跨线程安全。共享一个 Session
+    时只能用锁保护整个请求，连网络等待也会被串行化；让每个工作线程持有
+    自己的 Session，既不需要长锁，也不会共享可变状态。
     """
 
-    def __init__(self) -> None:
-        super().__init__()
-        self._lock = threading.RLock()
+    def __init__(self, session_factory: Callable[[], requests.Session]) -> None:
+        self._session_factory = session_factory
+        self._local = threading.local()
 
-    def request(self, *args, **kwargs):
-        with self._lock:
-            return super().request(*args, **kwargs)
+    def get_session(self) -> requests.Session:
+        """返回当前线程专属的 Session，首次调用时创建。"""
+        session = getattr(self._local, "session", None)
+        if session is None:
+            session = self._session_factory()
+            self._local.session = session
+        return session
+
+    def get(self, *args, **kwargs):
+        return self.get_session().get(*args, **kwargs)
 
 
-def build_session(pool_size: int = DEFAULT_JOBS, max_retries: int = 0):
-    """构造共享 Session：连接池按并发数放大，重试策略可配。
+def build_session(pool_size: int = 1, max_retries: int = 0) -> requests.Session:
+    """构造 requests.Session；默认不包含 urllib3 的自动重试。
 
-    日常使用的连接池把 max_retries 设为 1（即不做自动重试），重试改由
-    get_with_retry 的循环负责，好在两次尝试之间检查总预算。
+    urllib3 的 Retry(total=1) 表示「失败后再自动重试 1 次」，不是不重试。
+    重试统一由 get_with_retry 的循环负责，这样每次尝试前都能检查总预算。
+    max_retries 只留给确实需要客户端内重试的调用方，抓取路径始终用 0。
     """
     retry = Retry(
         total=max_retries,
@@ -308,21 +324,18 @@ def build_session(pool_size: int = DEFAULT_JOBS, max_retries: int = 0):
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=pool_size, pool_maxsize=pool_size)
 
-    session = LockedSession()
+    session = requests.Session()
     session.headers.update(HEADERS)
     session.mount("http://", adapter)
     session.mount("https://", adapter)
     return session
 
 
-# 九个来源共用一个连接池。重试一律由 get_with_retry 的循环负责（策略里的
-# total=1 表示「不自动重试」），这样每次重试之间都能检查本轮总预算，
-# 而不是交给 urllib3 一路跑完。
-POOL_SIZE = max(DEFAULT_JOBS, 4)
-SESSION = build_session(pool_size=POOL_SIZE, max_retries=1)
+# 每个抓取线程各自懒创建一个单连接 Session。SESSION 只是线程本地会话的
+# 分发器，不包含锁；重试一律由 get_with_retry 的循环负责。
+SESSION = ThreadLocalSession(build_session)
 
 _deadline_state = threading.local()
-_budget: ContextVar[float] = ContextVar("budget", default=DEFAULT_BUDGET)
 
 
 def set_active_deadline(deadline: float | None) -> None:
@@ -389,9 +402,9 @@ def get_with_retry(
 ):
     """带重试的 GET，并在两次尝试之间检查本轮总预算。
 
-    - 始终走不自动重试的 Session：重试由这里的循环负责，这样预算一旦耗尽
-      就会立刻收手，而不是被 urllib3 拖到重试跑完；也让 max_retries 在任何
-      调用方式下都真实生效。
+    - 默认 Session 不开启 urllib3 自动重试：重试由这里的循环负责，这样预算
+      一旦耗尽就会立刻收手，也让 max_retries 在任何调用方式下都真实生效。
+    - 每次请求的 timeout 都会按剩余预算收紧，避免大 timeout 越过本轮截止时间。
     - 响应缺少 Location 属于业务判据，直接判失败，不再白白重试三次。
     """
     deadline = active_deadline()
@@ -402,17 +415,25 @@ def get_with_retry(
     last_error: Exception | None = None
 
     for attempt in range(attempts):
+        request_timeout = timeout
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise SourceTimeoutError(f"{name} 超出本轮总预算")
+            if isinstance(timeout, tuple):
+                request_timeout = tuple(
+                    min(part, remaining) if part is not None else remaining
+                    for part in timeout
+                )
+            else:
+                request_timeout = remaining if timeout is None else min(timeout, remaining)
 
         try:
             res = session.get(
                 url,
                 headers=request_headers or HEADERS,
                 allow_redirects=allow_redirects,
-                timeout=timeout,
+                timeout=request_timeout,
                 verify=verify,
             )
             res.raise_for_status()
@@ -434,52 +455,50 @@ def get_with_retry(
 
         if attempt == attempts - 1:
             break
-        time.sleep(default_backoff(attempt))
+        delay = default_backoff(attempt)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SourceTimeoutError(f"{name} 超出本轮总预算")
+            delay = min(delay, remaining)
+        time.sleep(delay)
 
     raise last_error if last_error is not None else RuntimeError(f"{name} 请求失败")
 
 
 def fetch_page(url, *, name="来源", request_headers=None, timeout=DEFAULT_TIMEOUT,
                max_retries=DEFAULT_RETRIES, verify=True):
-    """抓一个站点，永不抛出：返回 (text, warning)。"""
-    warning = ""
-    try:
-        res = get_with_retry(
-            name,
-            url,
-            request_headers=request_headers,
-            timeout=timeout,
-            max_retries=max_retries,
-            verify=verify,
-        )
-    except requests.exceptions.SSLError:
-        if not verify:
-            raise
-        urllib3.disable_warnings(category=InsecureRequestWarning)
-        warning = f"{name} HTTPS 证书校验失败，已仅对此站点关闭校验后重试"
-        res = get_with_retry(
-            name,
-            url,
-            request_headers=request_headers,
-            timeout=timeout,
-            max_retries=max_retries,
-            verify=False,
-        )
+    """抓取页面并返回 UTF-8 文本。
 
+    HTTPS 证书校验失败时直接抛出 SSLError，由来源抓取函数记为失败并沿用
+    上次成功值；不会自动关闭证书校验后重试。
+    """
+    res = get_with_retry(
+        name,
+        url,
+        request_headers=request_headers,
+        timeout=timeout,
+        max_retries=max_retries,
+        verify=verify,
+    )
     res.encoding = "utf-8"
-    return res.text, warning
+    return res.text
 
 
 def parse_chelper_changelog(markdown_text: str) -> str | None:
     """从 CHANGELOG.md 里取最新版本号。"""
-    match = VERSION_IN_MARKDOWN.search(markdown_text)
-    return match.group(1) if match else None
+    match = CHELPER_VERSION_LINE.search(markdown_text)
+    return match.group("version") if match else None
 
 
 def parse_chelper_release_date(markdown_text: str) -> str:
-    """从 CHANGELOG.md 的版本行里取日期，形如 `v26.1.0 20260828`。"""
-    match = CHELPER_DATE_IN_MARKDOWN.search(markdown_text)
-    if not match:
+    """取最新版本那一行的日期，形如 `v26.1.0 20260828`。
+
+    只认第一个版本行：如果最新版没有写日期、旧版本写了，不能把旧日期套到
+    最新版上。
+    """
+    match = CHELPER_VERSION_LINE.search(markdown_text)
+    if not match or not match.group("year"):
         return ""
 
     parts = match.groupdict()
@@ -562,7 +581,10 @@ def parse_announcement_release(payload: Mapping, short_version: str) -> str:
     for category in payload.get("list") or []:
         for item in category.get("list") or []:
             title = re.sub(r"<[^>]+>", "", str(item.get("title") or ""))
-            if short_version not in title:
+            # 版本号左侧不能紧挨数字或点、右侧不能紧挨数字，避免 7.1 命中
+            # 17.1；同时允许公告标题写完整版本号（如 7.1.0）。
+            version_pattern = rf"(?<![\d.]){re.escape(short_version)}(?!\d)"
+            if re.search(version_pattern, title) is None:
                 continue
             if "更新说明" not in title and "更新公告" not in title:
                 continue
@@ -586,33 +608,46 @@ def fetch_official_release_at(game: str, version: str) -> str:
 
     spec = ANNOUNCEMENT_SOURCES.get(game)
     result = ""
+    fetched = False
     if spec is not None:
         url = spec["api"] + "?" + urlencode(spec["params"])
         try:
             res = get_with_retry(f"{game} 公告", url, timeout=8, max_retries=1)
             payload = (res.json() or {}).get("data") or {}
             result = parse_announcement_release(payload, short_version)
+            fetched = True
         except Exception as e:  # 公告接口不可用时只保留构建时间
             print(f"警告: {game} 更新公告抓取失败: {e}")
 
-    with _official_release_lock:
-        _official_release_cache[key] = result
+    # 请求失败不缓存，否则共享同一公告的第二个来源（例如原神失败后的云·原神）
+    # 会直接拿到空值，连补抓的机会都没有。成功但没找到匹配公告才值得缓存。
+    if fetched:
+        with _official_release_lock:
+            _official_release_cache[key] = result
     return result
 
 
-def attach_official_releases(results: Sequence[SourceResult]) -> list[SourceResult]:
-    """主抓取完成后，best-effort 补上米哈游系的官方发行时间。"""
+def attach_official_releases(
+    results: Sequence[SourceResult], *, budget: float | None = None
+) -> list[SourceResult]:
+    """主抓取完成后，在独立预算内 best-effort 补上米哈游系的官方发行时间。"""
     specs = {spec.name: spec for spec in REDIRECT_SOURCES}
     updated: list[SourceResult] = []
-    for result in results:
-        spec = specs.get(result.name)
-        if not result.ok or spec is None or not spec.announcement_game:
-            updated.append(result)
-            continue
+    previous_deadline = active_deadline()
+    if budget is not None:
+        set_active_deadline(time.monotonic() + max(0.0, float(budget)))
+    try:
+        for result in results:
+            spec = specs.get(result.name)
+            if not result.ok or spec is None or not spec.announcement_game:
+                updated.append(result)
+                continue
 
-        released = fetch_official_release_at(spec.announcement_game, result.version)
-        updated.append(replace(result, released_at=released) if released else result)
-    return updated
+            released = fetch_official_release_at(spec.announcement_game, result.version)
+            updated.append(replace(result, released_at=released) if released else result)
+        return updated
+    finally:
+        set_active_deadline(previous_deadline)
 
 
 def fetch_miyoushe() -> SourceResult:
@@ -634,7 +669,7 @@ def fetch_miyoushe() -> SourceResult:
             fetched_at=now_iso(),
             message=f"{name} 抓取成功: v{version}",
         )
-    except requests.exceptions.RequestException as e:
+    except (requests.exceptions.RequestException, SourceTimeoutError) as e:
         return SourceResult(name=name, ok=False, message=f"{name} 抓取报错: {e}")
     except Exception as e:
         return SourceResult(name=name, ok=False, message=f"{name} 数据解析报错: {e}")
@@ -650,7 +685,7 @@ def fetch_redirect_source(spec: RedirectSource) -> SourceResult:
             max_retries=spec.retries,
             verify=spec.verify,
         )
-    except (requests.exceptions.RequestException, MissingLocationError) as e:
+    except (requests.exceptions.RequestException, MissingLocationError, SourceTimeoutError) as e:
         return SourceResult(name=spec.name, ok=False, message=f"{spec.name} 抓取报错: {e}")
 
     real_url = res.headers["Location"]
@@ -695,7 +730,7 @@ def fetch_kuaibao() -> SourceResult:
     name = "好游快爆"
     try:
         res = get_with_retry(name, KUAIBAO_API, allow_redirects=False, require_location=True)
-    except (requests.exceptions.RequestException, MissingLocationError) as e:
+    except (requests.exceptions.RequestException, MissingLocationError, SourceTimeoutError) as e:
         return SourceResult(name=name, ok=False, message=f"{name} 抓取报错: {e}")
 
     real_url = res.headers["Location"]
@@ -734,26 +769,22 @@ def fetch_kuaibao() -> SourceResult:
 def fetch_chelper() -> SourceResult:
     name = "CHelper"
     try:
-        changelog, changelog_warning = fetch_page(
+        changelog = fetch_page(
             CHELPER_CHANGELOG_URL,
             name="CHelper",
             timeout=15,
             max_retries=2,
         )
-        if changelog_warning:
-            print(f"警告: {changelog_warning}")
 
         version = parse_chelper_changelog(changelog)
         released_at = parse_chelper_release_date(changelog) if version else ""
         if not version:
-            notes, notes_warning = fetch_page(
+            notes = fetch_page(
                 CHELPER_RELEASE_NOTES_URL,
                 name="CHelper",
                 timeout=15,
                 max_retries=2,
             )
-            if notes_warning:
-                print(f"警告: {notes_warning}")
             version = parse_chelper_release_notes(notes)
 
         if not version:
@@ -795,53 +826,63 @@ def _run_source(name: str, fetcher: Callable[[], SourceResult]) -> SourceResult:
     return replace(result, duration_ms=int((time.monotonic() - started) * 1000))
 
 
-def _run_with_deadline(name, fetcher, started):
-    """把本轮截止时间放进线程局部，让该线程内的网络调用都能看到。"""
-    set_active_deadline(started + budget_seconds())
+def _run_with_deadline(name, fetcher, deadline_at):
+    """把该来源的绝对截止时间放进线程局部，让本线程内的网络调用都能看到。"""
+    set_active_deadline(deadline_at)
     try:
         return fetcher()
     finally:
         set_active_deadline(None)
 
 
-def budget_seconds() -> float:
-    return _budget.get()
-
-
 def fetch_all(jobs: int = DEFAULT_JOBS, deadline: float = DEFAULT_BUDGET) -> list[SourceResult]:
-    """并发抓取全部来源；返回顺序与 build_sources 一致，永不抛出。"""
+    """并发抓取全部来源；返回顺序与 build_sources 一致，永不抛出。
+
+    绝对截止时间直接传给每个工作线程，不依赖 ContextVar 的隐式继承。
+    到达整轮预算后不再等待仍在运行的线程：它们会在下一次预算检查或收紧后的
+    请求超时处自行退出，本函数只负责把未完成者记为失败并返回。
+    """
     sources = build_sources()
     workers = max(1, min(jobs, len(sources)))
     started = time.monotonic()
-    token = _budget.set(deadline)
+    budget = max(0.0, float(deadline))
+    deadline_at = started + budget
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fetch")
 
     try:
-        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fetch") as pool:
-            futures = [
-                (name, pool.submit(_run_source, name, partial(_run_with_deadline, name, fetcher, started)))
-                for name, fetcher in sources
-            ]
-            done, _ = wait([future for _, future in futures], timeout=deadline)
+        futures = [
+            (
+                name,
+                pool.submit(
+                    _run_source,
+                    name,
+                    partial(_run_with_deadline, name, fetcher, deadline_at),
+                ),
+            )
+            for name, fetcher in sources
+        ]
+        done, _ = wait([future for _, future in futures], timeout=budget)
 
-            results = []
-            for name, future in futures:
-                if future not in done:
-                    future.cancel()
-                    results.append(
-                        SourceResult(
-                            name=name,
-                            ok=False,
-                            message=f"{name} 超过 {deadline:.0f} 秒预算，未完成",
-                        )
+        results = []
+        for name, future in futures:
+            if future not in done:
+                future.cancel()
+                results.append(
+                    SourceResult(
+                        name=name,
+                        ok=False,
+                        message=f"{name} 超过 {budget:g} 秒预算，未完成",
                     )
-                    continue
-                try:
-                    results.append(future.result())
-                except Exception as e:
-                    results.append(SourceResult(name=name, ok=False, message=f"{name} 发生未知报错: {e}"))
-            return results
+                )
+                continue
+            try:
+                results.append(future.result())
+            except Exception as e:
+                results.append(SourceResult(name=name, ok=False, message=f"{name} 发生未知报错: {e}"))
+        return results
     finally:
-        _budget.reset(token)
+        # 不能用 with / shutdown(wait=True)：那会等慢线程跑完，整个预算也就失效了。
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def describe_fetched_at(value: str) -> str:
@@ -855,6 +896,23 @@ def describe_fetched_at(value: str) -> str:
     if stamp.tzinfo is not None:
         stamp = stamp.astimezone()
     return stamp.strftime("%Y-%m-%d %H:%M")
+
+
+def latest_fetched_at(results: Sequence[SourceResult]) -> str:
+    """返回结果中最近一次实质更新的时间，用于稳定的降级页同步时间。"""
+    stamps: list[tuple[datetime, str]] = []
+    for result in results:
+        value = result.fetched_at
+        if not value:
+            continue
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        stamps.append((stamp, value))
+    return max(stamps, key=lambda item: item[0])[1] if stamps else ""
 
 
 def render_line(result: SourceResult) -> str:
@@ -1109,11 +1167,32 @@ def fallback_state(state: Mapping, merged: Sequence[SourceResult]) -> dict:
         for result in merged
         if result.ok
     }
+    previous_entries = state.get("entries") or {}
+    previous_updated_at = str(state.get("updated_at") or "")
+    if entries == previous_entries and previous_updated_at:
+        updated_at = previous_updated_at
+    else:
+        updated_at = now_iso()
     return {
         "_version": 2,
-        "updated_at": now_iso(),
+        "updated_at": updated_at,
         "entries": entries,
     }
+
+
+STATE_COMPARE_FIELDS = (
+    "version",
+    "url",
+    "reference",
+    "reference_label",
+    "released_at",
+    "built_at",
+)
+
+
+def _matches_stored_result(result: SourceResult, entry: Mapping) -> bool:
+    """判断本轮成功结果是否与历史条目在所有实质字段上完全一致。"""
+    return all(str(entry.get(field) or "") == getattr(result, field) for field in STATE_COMPARE_FIELDS)
 
 
 def merge_with_last_good(
@@ -1138,6 +1217,14 @@ def merge_with_last_good(
                     patches["built_at"] = str(entry["built_at"])
                 if patches:
                     result = replace(result, **patches)
+            # 只刷新实质字段；没有变化就保留上次的 fetched_at，避免每天仅因
+            # 时间戳变化而改写页面。旧条目没有时间戳时则补写本轮时间。
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("fetched_at")
+                and _matches_stored_result(result, entry)
+            ):
+                result = replace(result, fetched_at=str(entry["fetched_at"]))
             merged.append(replace(result, stale=False))
             continue
 
@@ -1165,12 +1252,20 @@ def merge_with_last_good(
     return merged, stale
 
 
-def status_snapshot(results: Sequence[SourceResult], generated_at: str, published: bool) -> dict:
+def status_snapshot(
+    results: Sequence[SourceResult],
+    generated_at: str,
+    published: bool,
+    stale: Sequence[str] = (),
+) -> dict:
     """本轮抓取结果的机器可读快照，供 CI 生成摘要，不参与页面渲染。
 
-    记录的是原始抓取结果（而不是合并后的页面内容），这样某次降级是「哪个
-    来源真的坏了」一眼可见；带上的耗时用于区分「接口慢」和「接口坏了」。
+    记录的是原始抓取结果（不是合并后的页面内容）：`ok` 表示本轮是否抓取
+    成功，`stale` 表示失败后是否沿用了上次成功值。这样既能看到哪个来源
+    真的坏了，也能统计有多少来源在使用旧数据；耗时用于区分「接口慢」和
+    「接口坏了」。
     """
+    stale_names = set(stale)
     return {
         "_version": 1,
         "generated_at": generated_at,
@@ -1179,7 +1274,7 @@ def status_snapshot(results: Sequence[SourceResult], generated_at: str, publishe
             {
                 "name": result.name,
                 "ok": result.ok,
-                "stale": result.stale,
+                "stale": result.name in stale_names,
                 "version": result.version,
                 "url": result.url,
                 "released_at": result.released_at,
@@ -1199,7 +1294,7 @@ def run(args: argparse.Namespace) -> int:
 
     results = fetch_all(jobs=normalize_jobs(args.jobs), deadline=normalize_budget(args.budget))
     # 公告接口只用来补「发行时间」，放在主抓取之后，失败也不影响链接与版本
-    results = attach_official_releases(results)
+    results = attach_official_releases(results, budget=ANNOUNCEMENT_BUDGET)
     for result in results:
         print(result.message)
 
@@ -1214,17 +1309,21 @@ def run(args: argparse.Namespace) -> int:
 
     merged, stale = merge_with_last_good(results, state)
     generated_at = now_iso()
+    # 降级页顶部的“同步时间”取页面数据最近一次实质更新时刻；整轮都沿用
+    # 历史值时它保持不变，持续故障期间就不会每天产生仅时间不同的提交。
+    page_timestamp = latest_fetched_at(merged) or str(state.get("updated_at") or "") or generated_at
 
     if not merged:
-        write_page(
-            status_path,
-            json.dumps(
-                status_snapshot(results, generated_at, published=False),
-                ensure_ascii=False,
-                indent=2,
+        if write_allowed(args):
+            write_page(
+                status_path,
+                json.dumps(
+                    status_snapshot(results, generated_at, published=False, stale=stale),
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                + "\n",
             )
-            + "\n",
-        )
         print(
             f"本次有 {len(failures)} 个应用抓取失败，且没有可沿用的历史值，"
             f"保留上一次的 {output} 不生成新文件"
@@ -1233,14 +1332,16 @@ def run(args: argparse.Namespace) -> int:
 
     if not write_allowed(args):
         print(f"本地运行不生成 {output}（仅 GitHub Actions 自动更新或加 --write 参数时生成）")
-        return EXIT_DEGRADED if (failures or stale) and not args.strict else EXIT_OK
+        if failures or stale:
+            return EXIT_FAILED if args.strict else EXIT_DEGRADED
+        return EXIT_OK
 
-    write_page(output, render_page(merged, generated_at))
+    write_page(output, render_page(merged, page_timestamp))
     write_page(state_path, json.dumps(fallback_state(state, merged), ensure_ascii=False, indent=2) + "\n")
     write_page(
         status_path,
         json.dumps(
-            status_snapshot(results, generated_at, published=True),
+            status_snapshot(results, generated_at, published=True, stale=stale),
             ensure_ascii=False,
             indent=2,
         )
@@ -1253,7 +1354,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"已生成 {output}")
 
     if failures and not any(result.ok for result in results):
-        # 最容易误判的一种情况：页面「看起来更新了」，其实一个来源都没抓到
+        # 最容易误判的一种情况：页面刚生成，其实一个来源都没抓到
         print(
             f"警告: 本轮 {len(failures)} 个来源全部抓取失败，"
             f"页面内容全部来自上一次成功值，没有任何新数据"
@@ -1279,11 +1380,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
-    """命令行入口：执行后清理本地生成的缓存目录。"""
+    """命令行入口：执行后清理本地生成的缓存目录。
+
+    单个来源的异常在 fetch_all 内已经被隔离；能走到这里的未预期异常说明
+    程序本身坏了。用独立的退出码报告，避免与「有来源暂时降级」(1) 或
+    「无可用数据」(2) 混淆，也避免编排层把它当作可提交的正常结果。
+    """
     args = parse_args(argv)
     cleanup = not args.no_cleanup
     try:
-        return run(args)
+        try:
+            return run(args)
+        except Exception as e:
+            print(f"未预期异常: {e!r}", file=sys.stderr)
+            traceback.print_exc()
+            return EXIT_ERROR
     finally:
         if cleanup:
             for name in cleanup_caches(Path(__file__).resolve().parent):

@@ -170,6 +170,26 @@ def test_attach_official_releases_keeps_result_when_unavailable(monkeypatch):
     assert updated[0].built_at == "2026-08-03T15:53:01+08:00"
 
 
+def test_attach_official_releases_runs_in_its_own_budget(monkeypatch):
+    seen = {}
+    result = us.SourceResult(name="原神", ok=True, version="7.0.0")
+
+    def fake_fetch(game, version):
+        seen["deadline"] = us.active_deadline()
+        return ""
+
+    monkeypatch.setattr(us, "fetch_official_release_at", fake_fetch)
+    us.set_active_deadline(None)
+    before = time.monotonic()
+    us.attach_official_releases([result], budget=5)
+    after = time.monotonic()
+
+    assert seen["deadline"] is not None
+    assert before + 5 <= seen["deadline"] <= after + 5
+    # 公告补抓的临时预算不能泄漏给调用方后续的抓取
+    assert us.active_deadline() is None
+
+
 def test_pvz2_uses_its_own_version_pattern(monkeypatch):
     patch_location(
         monkeypatch,
@@ -247,6 +267,52 @@ def test_parse_announcement_release_strips_html_titles():
     assert us.parse_announcement_release(payload, "3.3") == "2026-10-21T06:00:00+08:00"
 
 
+def _announcement_payload(*titles):
+    return {
+        "timezone": 8,
+        "list": [
+            {
+                "list": [
+                    {"title": title, "start_time": "2026-09-23 07:00:00"}
+                    for title in titles
+                ]
+            }
+        ],
+    }
+
+
+def test_parse_announcement_release_respects_version_boundaries():
+    assert us.parse_announcement_release(
+        _announcement_payload("17.1版本更新说明", "7.10版本更新说明"), "7.1"
+    ) == ""
+    assert us.parse_announcement_release(
+        _announcement_payload("「新版本」7.1.0版本更新说明"), "7.1"
+    ) == "2026-09-23T07:00:00+08:00"
+
+
+def test_official_release_failure_is_not_cached(monkeypatch):
+    class GoodResponse:
+        def json(self):
+            return {"data": _announcement_payload("7.1版本更新说明")}
+
+    calls = []
+
+    def fake_get_with_retry(name, url, **kwargs):
+        calls.append(name)
+        if len(calls) == 1:
+            raise us.SourceTimeoutError("第一次超时")
+        return GoodResponse()
+
+    monkeypatch.setattr(us, "_official_release_cache", {})
+    monkeypatch.setattr(us, "get_with_retry", fake_get_with_retry)
+
+    assert us.fetch_official_release_at("hk4e", "7.1.0") == ""
+    assert us.fetch_official_release_at("hk4e", "7.1.0") == "2026-09-23T07:00:00+08:00"
+    # 成功的结果照常复用；只有失败不写入缓存
+    assert us.fetch_official_release_at("hk4e", "7.1.0") == "2026-09-23T07:00:00+08:00"
+    assert len(calls) == 2
+
+
 def test_taptap_rewrites_version_and_download_url(monkeypatch):
     patch_location(
         monkeypatch,
@@ -315,6 +381,31 @@ def test_missing_location_is_reported_as_failure(monkeypatch):
     assert "抓取报错" in result.message
 
 
+@pytest.mark.parametrize(
+    "fetcher",
+    [
+        us.fetch_miyoushe,
+        lambda: us.fetch_redirect_source(redirect_source("原神")),
+        us.fetch_kuaibao,
+        us.fetch_chelper,
+    ],
+    ids=["米游社", "原神", "好游快爆", "CHelper"],
+)
+def test_budget_timeout_is_reported_as_fetch_error_not_parse_error(monkeypatch, fetcher):
+    def raise_timeout(*args, **kwargs):
+        raise us.SourceTimeoutError("超出本轮总预算")
+
+    monkeypatch.setattr(us, "get_with_retry", raise_timeout)
+
+    result = fetcher()
+
+    assert not result.ok
+    assert "抓取报错" in result.message
+    assert "超出本轮总预算" in result.message
+    assert "未知报错" not in result.message
+    assert "解析报错" not in result.message
+
+
 def test_kuaibao_builds_four_part_version(monkeypatch):
     filename = "HYKB15820420260819wap1.apk"
     patch_location(monkeypatch, f"https://d.3839app.net/video/hykb/{filename}")
@@ -362,7 +453,7 @@ def test_chelper_prefers_changelog_version(monkeypatch):
         "v26.1.0 20260828 1. 增加若干功能\n"
         "v26.0.9 20260718 2. 修改若干问题\n"
     )
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: (changelog, ""))
+    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: changelog)
 
     result = us.fetch_chelper()
 
@@ -386,13 +477,22 @@ def test_parse_chelper_release_date_returns_empty_without_a_date():
     assert us.parse_chelper_release_date("没有版本行") == ""
 
 
+def test_chelper_latest_version_without_date_does_not_borrow_an_old_one(monkeypatch):
+    changelog = "v26.2.0 1. 最新版暂未写日期\nv26.1.0 20260828 2. 旧版本\n"
+    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: changelog)
+
+    result = us.fetch_chelper()
+
+    assert result.ok
+    assert result.version == "26.2.0"
+    assert result.released_at == ""
+
+
 def test_chelper_falls_back_to_release_notes(monkeypatch):
     pages = {
-        us.CHELPER_CHANGELOG_URL: ("暂无版本号", ""),
-        us.CHELPER_RELEASE_NOTES_URL: (
+        us.CHELPER_CHANGELOG_URL: "暂无版本号",
+        us.CHELPER_RELEASE_NOTES_URL:
             "<html><head></head><body><h2>v1.2.3</h2></body></html>",
-            "",
-        ),
     }
     monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: pages[url])
 
@@ -405,7 +505,7 @@ def test_chelper_falls_back_to_release_notes(monkeypatch):
 
 
 def test_chelper_without_any_version_is_failure(monkeypatch):
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: ("no version here", ""))
+    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: "no version here")
 
     result = us.fetch_chelper()
 
@@ -413,31 +513,33 @@ def test_chelper_without_any_version_is_failure(monkeypatch):
     assert "版本号解析失败" in result.message
 
 
-def test_chelper_ssl_fallback_disables_verify_only_for_that_call(monkeypatch):
-    """P1-8：证书失败时的降级必须显式、可观察。"""
-
-    class PageResponse:
-        status_code = 200
-        headers = {}
-        text = "body"
-        encoding = None
-
+def test_fetch_page_tls_error_fails_without_disabling_verification(monkeypatch):
+    """证书校验失败直接报错，不能自动关闭校验后再发一次请求。"""
     calls = []
 
     def fake_get(name, url, **kwargs):
         calls.append(kwargs.get("verify"))
-        if len(calls) == 1:
-            raise requests.exceptions.SSLError("certificate verify failed")
-        return PageResponse()
+        raise requests.exceptions.SSLError("certificate verify failed")
 
     monkeypatch.setattr(us, "get_with_retry", fake_get)
-    monkeypatch.setattr(us.urllib3, "disable_warnings", lambda **kwargs: None)
 
-    text, warning = us.fetch_page("https://example.com/x", name="测试", verify=True)
+    with pytest.raises(requests.exceptions.SSLError):
+        us.fetch_page("https://example.com/x", name="测试", verify=True)
 
-    assert calls == [True, False]
-    assert text == "body"
-    assert "关闭校验" in warning
+    assert calls == [True]
+
+
+def test_chelper_tls_error_is_reported_as_source_failure(monkeypatch):
+    def fake_fetch_page(url, **kwargs):
+        raise requests.exceptions.SSLError("certificate verify failed")
+
+    monkeypatch.setattr(us, "fetch_page", fake_fetch_page)
+
+    result = us.fetch_chelper()
+
+    assert not result.ok
+    assert "CHelper 网页抓取报错" in result.message
+    assert "certificate verify failed" in result.message
 
 
 def test_fetch_page_does_not_downgrade_when_verify_already_disabled(monkeypatch):
@@ -540,6 +642,16 @@ def test_render_line_shows_release_date_only_when_known():
     assert "发行:" not in us.render_line(without_date)
 
 
+def test_latest_fetched_at_compares_timestamps_as_instants():
+    earlier = us.SourceResult(name="较早", ok=True, fetched_at="2026-10-01T10:00:00+08:00")
+    later = us.SourceResult(name="较晚", ok=True, fetched_at="2026-10-01T03:00:00+00:00")
+    invalid = us.SourceResult(name="无效", ok=True, fetched_at="not-a-time")
+    missing = us.SourceResult(name="缺失", ok=True)
+
+    assert us.latest_fetched_at([earlier, later, invalid, missing]) == later.fetched_at
+    assert us.latest_fetched_at([invalid, missing]) == ""
+
+
 def test_render_page_escapes_untrusted_values():
     results = [
         us.SourceResult(
@@ -588,21 +700,52 @@ def test_get_retry_delay_ignores_http_date_retry_after():
 
 
 def test_session_retry_policy_covers_retryable_status_codes():
-    """P1-6：连接池共享、可复用，重试策略本身也能被直接断言。"""
-    retry = us.SESSION.get_adapter("https://example.com").max_retries
+    """默认抓取会话不做隐式重试，显式配置时策略本身也正确。"""
+    retry = us.build_session().get_adapter("https://example.com").max_retries
 
-    # total=1 表示连接池自己不做自动重试，重试交给 get_with_retry 的循环
-    assert retry.total == 1
+    # total 表示「失败后再试几次」：0 才是真的不自动重试，交给外层循环。
+    assert retry.total == 0
+    assert retry.connect == 0
+    assert retry.read == 0
+    assert retry.status == 0
     assert set(us.RETRYABLE_STATUS_CODES).issubset(set(retry.status_forcelist))
     assert retry.allowed_methods == frozenset({"GET"})
     assert retry.raise_on_status is False
     assert retry.respect_retry_after_header is True
 
+    configured = us.build_session(max_retries=2).get_adapter("https://example.com").max_retries
+    assert configured.total == 2
+    assert configured.connect == 2
+    assert configured.read == 2
+    assert configured.status == 2
 
-def test_shared_session_pool_matches_job_count():
-    adapter = us.SESSION.get_adapter("https://example.com")
 
-    assert adapter._pool_maxsize == us.POOL_SIZE >= us.DEFAULT_JOBS
+def test_build_session_pool_size_matches_requested_pool():
+    adapter = us.build_session(pool_size=4).get_adapter("https://example.com")
+
+    assert adapter._pool_maxsize == 4
+
+
+def test_thread_local_session_is_one_per_thread():
+    created = []
+
+    def factory():
+        created.append(object())
+        return created[-1]
+
+    sessions = us.ThreadLocalSession(factory)
+    main_session = sessions.get_session()
+    assert sessions.get_session() is main_session
+
+    seen = []
+    worker = threading.Thread(target=lambda: seen.append(sessions.get_session()))
+    worker.start()
+    worker.join()
+
+    assert len(created) == 2
+    assert seen[0] is not main_session
+    # 主线程仍然拿回自己的那一个，不会被工作线程覆盖
+    assert sessions.get_session() is main_session
 
 
 def test_get_with_retry_requires_location_without_retrying(fake_session):
@@ -669,12 +812,7 @@ def test_fetch_all_turns_crash_into_failure(monkeypatch):
 
 
 def test_fetch_all_marks_slow_source_as_failed_but_keeps_others(monkeypatch):
-    """P1-7：卡住的来源不会拖住其它来源，且被记为失败。
-
-    注意：Python 无法强杀卡在 socket 读取里的线程，等它的是解释器对工作
-    线程的 join（上限就是该请求自己的超时）。所以这里断言的是「记账正确
-    且预算生效」，而不是挂钟时间。
-    """
+    """卡住的来源不会拖住其它来源：预算一到就返回，并把它记为失败。"""
     release = threading.Event()
 
     def slow():
@@ -686,15 +824,56 @@ def test_fetch_all_marks_slow_source_as_failed_but_keeps_others(monkeypatch):
 
     monkeypatch.setattr(us, "build_sources", lambda: [("慢来源", slow), ("快来源", quick)])
 
+    started = time.monotonic()
     try:
         results = us.fetch_all(jobs=2, deadline=0.2)
     finally:
+        elapsed = time.monotonic() - started
         release.set()
 
     assert [r.name for r in results] == ["慢来源", "快来源"]
     assert not results[0].ok
+    assert "0.2 秒预算" in results[0].message
     assert "预算" in results[0].message
     assert results[1].ok
+    # 旧实现会被 with ThreadPoolExecutor 的隐式 join 拖住 5 秒
+    assert elapsed < 1.5
+
+
+def test_fetch_all_passes_deadline_to_worker_thread(monkeypatch):
+    """预算必须进入工作线程；主线程设置它不会自动被线程池继承。"""
+    seen = {}
+
+    def peek():
+        seen["deadline"] = us.active_deadline()
+        return us.SourceResult(name="查看", ok=True)
+
+    monkeypatch.setattr(us, "build_sources", lambda: [("查看", peek)])
+    us.set_active_deadline(None)
+    before = time.monotonic()
+    results = us.fetch_all(jobs=1, deadline=2)
+    after = time.monotonic()
+
+    assert results[0].ok
+    assert seen["deadline"] is not None
+    assert before + 2 <= seen["deadline"] <= after + 2
+    assert us.active_deadline() is None
+
+
+def test_get_with_retry_clips_request_timeout_to_remaining_budget(fake_session):
+    session = fake_session(FakeResponse())
+    us.set_active_deadline(time.monotonic() + 0.6)
+    try:
+        us.get_with_retry("测试来源", "https://example.com", timeout=10)
+        us.get_with_retry("测试来源", "https://example.com", timeout=(8, 9))
+    finally:
+        us.set_active_deadline(None)
+
+    scalar_timeout = session.calls[0][1]["timeout"]
+    tuple_timeout = session.calls[1][1]["timeout"]
+    assert 0 < scalar_timeout <= 0.6001
+    assert isinstance(tuple_timeout, tuple) and len(tuple_timeout) == 2
+    assert all(0 < part <= 0.6001 for part in tuple_timeout)
 
 
 def test_get_with_retry_stops_when_budget_is_exhausted(fake_session):
@@ -787,6 +966,24 @@ def test_state_roundtrip(tmp_path):
     assert state["entries"]["米游社"]["built_at"] == "2026-09-15T14:35:57+08:00"
 
 
+def test_fallback_state_only_advances_updated_at_when_entries_change(monkeypatch):
+    result = sample_result()
+    baseline = us.fallback_state({}, [result])
+    state = {
+        "_version": 2,
+        "updated_at": "2026-09-10T06:30:00+08:00",
+        "entries": baseline["entries"],
+    }
+    monkeypatch.setattr(us, "now_iso", lambda: "2026-10-02T06:30:00+08:00")
+
+    unchanged = us.fallback_state(state, [result])
+    changed = us.fallback_state(state, [us.replace(result, version="2.116.0")])
+
+    assert unchanged["entries"] == state["entries"]
+    assert unchanged["updated_at"] == state["updated_at"]
+    assert changed["updated_at"] == "2026-10-02T06:30:00+08:00"
+
+
 def test_legacy_state_moves_old_release_time_into_build_time(tmp_path):
     """v1 的 released_at 存的是构建时间，升级后要迁移到 built_at。"""
     state_path = tmp_path / "state.json"
@@ -854,6 +1051,56 @@ def test_merge_with_last_good_keeps_fresh_and_marks_stale():
     assert merged[1].version == "7.0.0"
     assert merged[1].fetched_at == "2026-09-10T06:30:00+08:00"
     assert stale == ["原神"]
+
+
+def test_merge_preserves_fetched_at_when_all_rendered_fields_are_unchanged():
+    old = us.replace(
+        sample_result(),
+        released_at="2026-09-23T07:00:00+08:00",
+        built_at="2026-09-15T14:35:57+08:00",
+    )
+    entries = us.fallback_state({}, [old])["entries"]
+    fresh = us.replace(old, fetched_at="2026-10-02T06:30:00+08:00")
+
+    merged, stale = us.merge_with_last_good([fresh], {"entries": entries})
+
+    assert merged[0].fetched_at == old.fetched_at
+    assert stale == []
+
+
+def test_merge_backfills_fetched_at_when_the_old_entry_has_none():
+    old = us.replace(sample_result(), fetched_at="")
+    entries = us.fallback_state({}, [old])["entries"]
+    fresh = us.replace(old, fetched_at="2026-10-02T06:30:00+08:00")
+
+    merged, _ = us.merge_with_last_good([fresh], {"entries": entries})
+
+    assert merged[0].fetched_at == fresh.fetched_at
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"version": "2.116.0"},
+        {"url": "https://example.com/changed.apk"},
+        {"reference": "changed_reference"},
+        {"reference_label": "识别标识"},
+        {"released_at": "2026-10-01T07:00:00+08:00"},
+        {"built_at": "2026-09-30T14:35:57+08:00"},
+    ],
+)
+def test_merge_refreshes_fetched_at_when_a_rendered_field_changes(changes):
+    old = us.replace(
+        sample_result(),
+        released_at="2026-09-23T07:00:00+08:00",
+        built_at="2026-09-15T14:35:57+08:00",
+    )
+    entries = us.fallback_state({}, [old])["entries"]
+    fresh = us.replace(old, fetched_at="2026-10-02T06:30:00+08:00", **changes)
+
+    merged, _ = us.merge_with_last_good([fresh], {"entries": entries})
+
+    assert merged[0].fetched_at == fresh.fetched_at
 
 
 def test_merge_without_history_drops_failed_sources():
@@ -945,6 +1192,25 @@ def test_parse_page_entries_recovers_release_date():
     assert entries["米游社"]["built_at"] == "2026-09-15 14:35:57"
 
 
+def test_parse_page_entries_recovers_fresh_and_stale_rows():
+    """带 [沿用 …] 标记的行和正常行一样，都必须能反推回历史值。"""
+    fresh = sample_result("米游社", version="2.116.0")
+    stale = us.replace(
+        sample_result("原神", version="7.0.0", url="https://example.com/yuanshen_7.0.0.apk"),
+        stale=True,
+    )
+    page = us.render_page([fresh, stale], generated_at="2026-10-01T06:30:00+08:00")
+
+    entries = us.parse_page_entries(page)
+
+    assert set(entries) == {"米游社", "原神"}
+    assert entries["米游社"]["version"] == "2.116.0"
+    assert entries["原神"]["version"] == "7.0.0"
+    assert entries["原神"]["url"] == "https://example.com/yuanshen_7.0.0.apk"
+    assert entries["原神"]["reference"] == "mihoyobbs"
+    assert entries["原神"]["fetched_at"] == "2026-09-12T06:30:00+08:00"
+
+
 def test_parse_page_entries_reads_the_legacy_page_format():
     """仓库里已提交的旧页面没有 data-* 属性，兜底必须也能读懂它。"""
     legacy_page = (
@@ -1008,6 +1274,90 @@ def test_main_writes_output_and_state_when_all_sources_succeed(monkeypatch, tmp_
     assert code == us.EXIT_OK
     assert output.read_text(encoding="utf-8") == us.render_page(results)
     assert json.loads(state.read_text(encoding="utf-8"))["entries"]["米游社"]["version"] == "2.115.0"
+
+
+def test_main_does_not_rewrite_timestamps_when_source_data_is_unchanged(monkeypatch, tmp_path):
+    clock = {"now": "2026-10-01T06:30:00+08:00"}
+    current_results = [sample_result()]
+    monkeypatch.setattr(us, "now_iso", lambda: clock["now"])
+    monkeypatch.setattr(us, "fetch_all", lambda *args, **kwargs: current_results)
+    output = tmp_path / "index.html"
+    state = tmp_path / "state.json"
+
+    assert us.main(run_args(tmp_path)) == us.EXIT_OK
+    first_page = output.read_text(encoding="utf-8")
+    first_state = state.read_text(encoding="utf-8")
+
+    clock["now"] = "2026-10-02T06:30:00+08:00"
+    current_results = [
+        us.replace(sample_result(), fetched_at="2026-10-02T06:30:00+08:00")
+    ]
+    assert us.main(run_args(tmp_path)) == us.EXIT_OK
+
+    assert output.read_text(encoding="utf-8") == first_page
+    assert state.read_text(encoding="utf-8") == first_state
+    snapshot = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+    assert snapshot["generated_at"] == "2026-10-02T06:30:00+08:00"
+
+
+def test_main_refreshes_timestamps_when_a_source_actually_changes(monkeypatch, tmp_path):
+    clock = {"now": "2026-10-01T06:30:00+08:00"}
+    current_results = [
+        us.replace(sample_result(), fetched_at="2026-10-01T06:30:00+08:00")
+    ]
+    monkeypatch.setattr(us, "now_iso", lambda: clock["now"])
+    monkeypatch.setattr(us, "fetch_all", lambda *args, **kwargs: current_results)
+    output = tmp_path / "index.html"
+    state = tmp_path / "state.json"
+
+    assert us.main(run_args(tmp_path)) == us.EXIT_OK
+
+    clock["now"] = "2026-10-02T06:30:00+08:00"
+    current_results = [
+        us.replace(
+            sample_result(),
+            version="2.116.0",
+            url="https://example.com/b.apk",
+            fetched_at="2026-10-02T06:30:00+08:00",
+        )
+    ]
+    assert us.main(run_args(tmp_path)) == us.EXIT_OK
+
+    page = output.read_text(encoding="utf-8")
+    saved = json.loads(state.read_text(encoding="utf-8"))
+    assert "v2.116.0" in page
+    assert 'data-fetched-at="2026-10-02T06:30:00+08:00"' in page
+    assert saved["updated_at"] == "2026-10-02T06:30:00+08:00"
+    assert saved["entries"]["米游社"]["fetched_at"] == "2026-10-02T06:30:00+08:00"
+
+
+def test_repeated_outage_does_not_churn_page_or_state_timestamps(monkeypatch, tmp_path):
+    clock = {"now": "2026-10-01T06:30:00+08:00"}
+    current_results = [
+        us.replace(sample_result(), fetched_at="2026-10-01T06:30:00+08:00")
+    ]
+    monkeypatch.setattr(us, "now_iso", lambda: clock["now"])
+    monkeypatch.setattr(us, "fetch_all", lambda *args, **kwargs: current_results)
+    output = tmp_path / "index.html"
+    state = tmp_path / "state.json"
+
+    assert us.main(run_args(tmp_path)) == us.EXIT_OK
+
+    clock["now"] = "2026-10-02T06:30:00+08:00"
+    current_results = [us.SourceResult(name="米游社", ok=False, message="米游社 抓取报错")]
+    assert us.main(run_args(tmp_path)) == us.EXIT_DEGRADED
+    degraded_page = output.read_text(encoding="utf-8")
+    degraded_state = state.read_text(encoding="utf-8")
+    assert "同步时间：2026-10-01T06:30:00+08:00" in degraded_page
+    assert "沿用" in degraded_page
+
+    clock["now"] = "2026-10-03T06:30:00+08:00"
+    assert us.main(run_args(tmp_path)) == us.EXIT_DEGRADED
+
+    assert output.read_text(encoding="utf-8") == degraded_page
+    assert state.read_text(encoding="utf-8") == degraded_state
+    snapshot = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+    assert snapshot["generated_at"] == "2026-10-03T06:30:00+08:00"
 
 
 def test_main_creates_output_parent_directories(monkeypatch, tmp_path):
@@ -1107,6 +1457,73 @@ def test_strict_mode_escalates_degraded_to_failed(monkeypatch, tmp_path):
     code = us.main(run_args(tmp_path, "--strict"))
 
     assert code == us.EXIT_FAILED
+
+
+@pytest.mark.parametrize(
+    ("strict", "expected"),
+    [(False, us.EXIT_DEGRADED), (True, us.EXIT_FAILED)],
+)
+def test_dry_run_reports_degraded_without_writing(monkeypatch, tmp_path, strict, expected):
+    """只看不写时也要如实报告降级；--strict 不能因为没加 --write 就返回成功。"""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    state = tmp_path / "state.json"
+    write_state(state, {"原神": {"url": "https://example.com/a.apk", "version": "7.0.0"}})
+    before = state.read_text(encoding="utf-8")
+    monkeypatch.setattr(
+        us,
+        "fetch_all",
+        lambda *args, **kwargs: [
+            sample_result(),
+            us.SourceResult(name="原神", ok=False, message="原神 抓取报错"),
+        ],
+    )
+    output = tmp_path / "index.html"
+    status = tmp_path / "status.json"
+    args = [
+        "--output",
+        str(output),
+        "--state",
+        str(state),
+        "--status",
+        str(status),
+        "--no-cleanup",
+    ]
+    if strict:
+        args.append("--strict")
+
+    code = us.main(args)
+
+    assert code == expected
+    assert not output.exists()
+    assert not status.exists()
+    assert state.read_text(encoding="utf-8") == before
+
+
+def test_dry_run_does_not_write_status_when_nothing_publishes(monkeypatch, tmp_path):
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    monkeypatch.setattr(
+        us,
+        "fetch_all",
+        lambda *args, **kwargs: [us.SourceResult(name="原神", ok=False, message="原神 抓取报错")],
+    )
+    output = tmp_path / "index.html"
+    status = tmp_path / "status.json"
+
+    code = us.main(
+        [
+            "--output",
+            str(output),
+            "--state",
+            str(tmp_path / "state.json"),
+            "--status",
+            str(status),
+            "--no-cleanup",
+        ]
+    )
+
+    assert code == us.EXIT_FAILED
+    assert not output.exists()
+    assert not status.exists()
 
 
 def test_github_actions_environment_enables_write(monkeypatch, tmp_path):
@@ -1269,3 +1686,52 @@ def test_status_snapshot_is_written_even_when_nothing_publishes(monkeypatch, tmp
     snapshot = json.loads(status.read_text(encoding="utf-8"))
     assert snapshot["published"] is False
     assert snapshot["sources"][0]["ok"] is False
+
+
+def test_status_snapshot_marks_source_that_fell_back_to_history(monkeypatch, tmp_path):
+    """原始抓取 ok=False，但页面用了历史值——这两个事实都要能看出来。"""
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    state = tmp_path / "state.json"
+    write_state(
+        state,
+        {
+            "原神": {
+                "version": "7.0.0",
+                "url": "https://example.com/yuanshen_7.0.0.apk",
+                "reference": "yuanshen_7.0.0.apk",
+                "fetched_at": "2026-09-10T06:30:00+08:00",
+            }
+        },
+    )
+    monkeypatch.setattr(
+        us,
+        "fetch_all",
+        lambda *args, **kwargs: [
+            sample_result(),
+            us.SourceResult(name="原神", ok=False, message="原神 抓取报错"),
+        ],
+    )
+
+    code = us.main(run_args(tmp_path))
+
+    assert code == us.EXIT_DEGRADED
+    snapshot = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+    sources = {source["name"]: source for source in snapshot["sources"]}
+    assert snapshot["published"] is True
+    assert sources["米游社"]["ok"] is True
+    assert sources["米游社"]["stale"] is False
+    assert sources["原神"]["ok"] is False
+    assert sources["原神"]["stale"] is True
+    assert sources["原神"]["message"] == "原神 抓取报错"
+
+
+def test_run_cli_maps_unexpected_exception_to_distinct_exit_code(monkeypatch, capsys):
+    def boom(args):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(us, "run", boom)
+
+    code = us.run_cli(["--no-cleanup"])
+
+    assert code == us.EXIT_ERROR == 3
+    assert "boom" in capsys.readouterr().err
