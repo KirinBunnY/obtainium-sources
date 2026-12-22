@@ -1,6 +1,6 @@
 {
   "_version": 2,
-  "updated_at": "2026-12-18T01:36:10+00:00",
+  "updated_at": "2026-12-22T03:28:04+00:00",
   "entries": {
     "米游社": {
       "version": "2.121.0",
@@ -66,13 +66,13 @@
       "built_at": ""
     },
     "好游快爆": {
-      "version": "1.5.8.204",
-      "url": "https://d.3839app.net/video/hykb/HYKB15820420260819wap1.apk",
-      "reference": "HYKB15820420260819wap1.apk",
+      "version": "1.5.8.307",
+      "url": "https://d.3839app.net/video/hykb/HYKB15830720261221wap1.apk",
+      "reference": "HYKB15830720261221wap1.apk",
       "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:05+00:00",
+      "fetched_at": "2026-12-22T03:24:13+00:00",
       "released_at": "",
-      "built_at": "2026-08-19"
+      "built_at": "2026-12-21"
     },
     "CHelper": {
       "version": "26.3.0",
