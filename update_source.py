@@ -1,4 +1,6 @@
-"""抓取各应用官方下载源，生成 Obtainium 自定义源页面。
+"""抓取米游社官方下载源，生成 Obtainium 自定义源页面。
+
+其余应用已迁至各自的稳定直连地址，本仓库只负责米游社的中转。
 
 设计要点（改动见 README 的「版本策略」一节）：
 
@@ -10,8 +12,8 @@
   工作线程，单个来源卡住不会拖慢整轮。
 - 抓取成功但版本、链接、参考标识和日期都没变时，沿用原来的抓取时间；
   状态文件的 updated_at 也只在内容变化时刷新，避免纯时间戳的每日提交。
-- 页面按「尽力而为」发布：某个来源失败时，沿用上一次成功抓到的值并在页面
-  上标注，而不是让九个应用一起停在旧版本。
+- 页面按「尽力而为」发布：来源失败时，沿用上一次成功抓到的值并在页面
+  上标注，而不是让页面停在旧版本。
 - 退出码区分故障等级：0 全部成功，1 有来源降级但页面已更新，2 无法生成页面，
   3 表示命令行遇到未预期异常（编排层据此避免提交可能不完整的结果）。
 - 本地运行时默认只打印结果，不写文件；加 --write 或运行在 GitHub Actions
@@ -38,7 +40,6 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
-from urllib.parse import urlencode
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -57,8 +58,6 @@ DEFAULT_JOBS = 8
 # 预算只用于兜住「真的卡死」，必须明显高于最慢的正常运行。
 DEFAULT_BUDGET = 180
 MAX_BUDGET = 600
-# 主抓取完成后再独立给官方公告补抓的预算，避免拖长整轮等待。
-ANNOUNCEMENT_BUDGET = 30
 BACKOFF_BASE = 1.5
 BACKOFF_MAX = 8
 RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -75,17 +74,6 @@ EXIT_FAILED = 2
 EXIT_ERROR = 3
 
 CACHE_DIRS = ("__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache")
-
-# 版本号格式白名单：宁可明确报失败，也不把残缺值写进页面
-ANCHORED_VERSION_PATTERNS = {
-    "原神": r"\d+\.\d+\.\d+",
-    "云·原神": r"\d+\.\d+\.\d+",
-    "云·星穹铁道": r"\d+\.\d+\.\d+",
-    "云·绝区零": r"\d+(\.\d+){0,2}",
-    "植物大战僵尸2": r"\d+\.\d+\.\d+",
-    "TapTap": r"\d+\.\d+\.\d+-rel#\d+",
-    "好游快爆": r"\d+\.\d+\.\d+\.\d+",
-}
 
 PAGE_TEMPLATE = """<!DOCTYPE html>
 <html>
@@ -111,18 +99,6 @@ PAGE_SOURCE_PATTERN = re.compile(r'<p\b[^>]*data-source="(?P<source>[^"]*)"[^>]*
 PAGE_FETCHED_PATTERN = re.compile(r'data-fetched-at="(?P<fetched>[^"]*)"')
 APK_NAME_PATTERN = re.compile(r"^[^/?#]+\.apk$", re.IGNORECASE)
 
-# 发行日期只能从部分来源的链接里直接取到：
-#   米哈游系：下载地址里的 14 位构建时间戳，如 /20260915143557_xxxx/
-#   好游快爆：文件名里的 8 位日期，如 HYKB15820420260819wap1.apk
-MIHOYO_RELEASE_PATTERN = re.compile(
-    r"/(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})"
-    r"(?P<hour>\d{2})(?P<minute>\d{2})(?P<second>\d{2})_[A-Za-z0-9]+"
-)
-KUAIBAO_RELEASE_PATTERN = re.compile(
-    r"HYKB\d{6}(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})"
-)
-
-
 class MissingLocationError(RuntimeError):
     """响应缺少 Location 跳转链接。"""
 
@@ -142,7 +118,7 @@ class SourceResult:
     reference: str = ""
     reference_label: str = "文件名参考"
     fetched_at: str = ""
-    # 官方发行时间（ISO 8601）：来自公告接口或更新日志
+    # 官方发行时间（ISO 8601）：预留的通用字段，当前米游社来源不填
     released_at: str = ""
     # 安装包构建/上传时间（ISO 8601）：来自下载链接里的时间戳
     built_at: str = ""
@@ -150,58 +126,6 @@ class SourceResult:
     duration_ms: int = 0
     message: str = ""
 
-
-@dataclass(frozen=True)
-class RedirectSource:
-    """通过 302 跳转获取下载地址的来源。"""
-
-    name: str
-    api: str
-    version_pattern: str = r"_([a-zA-Z0-9\.\-]+)\.apk"
-    version_transform: Callable[[str], str] | None = None
-    url_override: str | None = None
-    version_validate: str | None = None
-    reference_label: str = "文件名参考"
-    # 仅在确有不兼容的老站点上显式关闭；关闭时每次都会打印告警
-    verify: bool = True
-    retries: int = DEFAULT_RETRIES
-    # 对应官方公告的游戏标识；有值时会去抓「版本更新说明」的发布时间
-    announcement_game: str | None = None
-
-
-REDIRECT_SOURCES = (
-    RedirectSource(
-        "原神",
-        "https://ys-api.mihoyo.com/event/download_porter/link/ys_cn/official/android_default",
-        announcement_game="hk4e",
-    ),
-    RedirectSource(
-        "云·原神",
-        "https://api-takumi.mihoyo.com/event/download_porter/link/clgm_cn/official/android_web",
-        announcement_game="hk4e",
-    ),
-    RedirectSource(
-        "云·星穹铁道",
-        "https://act-api-takumi.mihoyo.com/event/download_porter/link/clgm_hkrpg-cn/official/android_default",
-        announcement_game="hkrpg",
-    ),
-    RedirectSource(
-        "云·绝区零",
-        "https://act-api-takumi.mihoyo.com/event/download_porter/link/clgm_nap-cn/official/android_cloudgame",
-        announcement_game="nap",
-    ),
-    RedirectSource(
-        "植物大战僵尸2",
-        "https://pvz2download.ditwan.cn/download-service/baokai",
-        version_pattern=r"baokai_([\d\.]+)_",
-    ),
-    RedirectSource(
-        "TapTap",
-        "https://d.taptap.cn/latest/seo-bing",
-        version_transform=lambda version: version.replace("-rel.", "-rel#"),
-        url_override="https://d.taptap.cn/latest/seo-bing#taptap_fake.apk",
-    ),
-)
 
 MIYOUSHE_API = (
     "https://bbs-api.miyoushe.com/misc/wapi/getLatestPkgVer?channel=miyousheluodi"
@@ -213,65 +137,6 @@ MIYOUSHE_HEADERS = {
     ),
     "Referer": "https://www.miyoushe.com/",
 }
-
-KUAIBAO_API = "https://d.3839.com/Cj"
-
-# 官方公告接口：getAnnList 不需要签名，直接返回各分类的公告列表。
-# timezone 字段为 8，即公告时间都是北京时间。
-ANNOUNCEMENT_SOURCES = {
-    "hk4e": {
-        "api": "https://hk4e-api.mihoyo.com/common/hk4e_cn/announcement/api/getAnnList",
-        "params": {
-            "game": "hk4e",
-            "game_biz": "hk4e_cn",
-            "lang": "zh-cn",
-            "bundle_id": "hk4e_cn",
-            "platform": "pc",
-            "region": "cn_gf01",
-            "level": "60",
-            "uid": "100000000",
-        },
-    },
-    "hkrpg": {
-        "api": "https://hkrpg-api.mihoyo.com/common/hkrpg_cn/announcement/api/getAnnList",
-        "params": {
-            "game": "hkrpg",
-            "game_biz": "hkrpg_cn",
-            "lang": "zh-cn",
-            "bundle_id": "hkrpg_cn",
-            "platform": "pc",
-            "region": "prod_gf_cn",
-            "level": "70",
-            "uid": "100000000",
-        },
-    },
-    "nap": {
-        "api": "https://announcement-api.mihoyo.com/common/nap_cn/announcement/api/getAnnList",
-        "params": {
-            "game": "nap",
-            "game_biz": "nap_cn",
-            "lang": "zh-cn",
-            "bundle_id": "nap_cn",
-            "platform": "pc",
-            "region": "prod_gf_cn",
-            "level": "60",
-            "uid": "100000000",
-        },
-    },
-}
-
-CHELPER_CHANGELOG_URL = "https://www.yanceymc.cn/api/chelper/CHANGELOG.md"
-CHELPER_RELEASE_NOTES_URL = "https://www.yanceymc.cn/chelper_doc/chelper-release-notes"
-CHELPER_DOWNLOAD_URL = "https://www.yanceymc.cn/api/chelper/CHelper-latest.apk"
-
-CHELPER_VERSION_LINE = re.compile(
-    r"^[vV]?(?P<version>\d+\.\d+\.\d+)"
-    r"(?:[ \t]+(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2}))?",
-    re.MULTILINE,
-)
-VERSION_IN_HEADING = re.compile(r"<h[1-3][^>]*>\s*[vV]?(\d+\.\d+\.\d+)")
-VERSION_ANYWHERE = re.compile(r"[vV](\d+\.\d+\.\d+)")
-
 
 def empty_state() -> dict:
     """last-good 状态文件的空结构。"""
@@ -361,8 +226,7 @@ def default_backoff(attempt: int) -> float:
 def is_retryable_error(error: Exception) -> bool:
     """只有网络抖动与可重试状态码才值得再试一次；4xx 契约错误立刻失败。
 
-    会话级 SSL 错误也不在这里重试：调用方（例如 CHelper）可能要用
-    关闭校验的方式降级，先重试三次只会白等。
+    TLS 证书校验失败也不在这里重试，由来源抓取函数按失败处理。
     """
     if isinstance(error, requests.exceptions.SSLError):
         return False
@@ -466,84 +330,8 @@ def get_with_retry(
     raise last_error if last_error is not None else RuntimeError(f"{name} 请求失败")
 
 
-def fetch_page(url, *, name="来源", request_headers=None, timeout=DEFAULT_TIMEOUT,
-               max_retries=DEFAULT_RETRIES, verify=True):
-    """抓取页面并返回 UTF-8 文本。
-
-    HTTPS 证书校验失败时直接抛出 SSLError，由来源抓取函数记为失败并沿用
-    上次成功值；不会自动关闭证书校验后重试。
-    """
-    res = get_with_retry(
-        name,
-        url,
-        request_headers=request_headers,
-        timeout=timeout,
-        max_retries=max_retries,
-        verify=verify,
-    )
-    res.encoding = "utf-8"
-    return res.text
-
-
-def parse_chelper_changelog(markdown_text: str) -> str | None:
-    """从 CHANGELOG.md 里取最新版本号。"""
-    match = CHELPER_VERSION_LINE.search(markdown_text)
-    return match.group("version") if match else None
-
-
-def parse_chelper_release_date(markdown_text: str) -> str:
-    """取最新版本那一行的日期，形如 `v26.1.0 20260828`。
-
-    只认第一个版本行：如果最新版没有写日期、旧版本写了，不能把旧日期套到
-    最新版上。
-    """
-    match = CHELPER_VERSION_LINE.search(markdown_text)
-    if not match or not match.group("year"):
-        return ""
-
-    parts = match.groupdict()
-    return f"{parts['year']}-{parts['month']}-{parts['day']}"
-
-
-def parse_chelper_release_notes(page_text: str) -> str | None:
-    """兜底方案：从更新日志页静态 HTML 的正文里取版本号。"""
-    body = page_text.split("</head>")[-1]
-    match = VERSION_IN_HEADING.search(body) or VERSION_ANYWHERE.search(body)
-    return match.group(1) if match else None
-
-
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
-
-
-def valid_version(version, pattern: str) -> bool:
-    """严格匹配：模式必须覆盖整个字符串，避免残缺版本号被当成有效值。"""
-    if not version:
-        return False
-    return re.fullmatch(f"(?:{pattern})", version) is not None
-
-
-def mihoyo_released_at(url: str) -> str:
-    """从米哈游下载地址里取构建时间戳，按北京时间转成 ISO 8601。"""
-    match = MIHOYO_RELEASE_PATTERN.search(url)
-    if not match:
-        return ""
-
-    parts = match.groupdict()
-    return (
-        f"{parts['year']}-{parts['month']}-{parts['day']}"
-        f"T{parts['hour']}:{parts['minute']}:{parts['second']}+08:00"
-    )
-
-
-def kuaibao_released_at(filename: str) -> str:
-    """从好游快爆文件名里取日期，返回 YYYY-MM-DD。"""
-    match = KUAIBAO_RELEASE_PATTERN.search(filename)
-    if not match:
-        return ""
-
-    parts = match.groupdict()
-    return f"{parts['year']}-{parts['month']}-{parts['day']}"
 
 
 def released_date(value: str) -> str:
@@ -563,91 +351,6 @@ def format_moment(value: str) -> str:
     date = released_date(value)
     clock = released_time(value)
     return f"{date} {clock}" if date and clock else date
-
-
-_official_release_cache: dict[tuple[str, str], str] = {}
-_official_release_lock = threading.Lock()
-
-
-def parse_announcement_release(payload: Mapping, short_version: str) -> str:
-    """从公告接口的 data 里找「短版本号 + 更新说明/更新公告」的发布时间。"""
-    timezone_value = payload.get("timezone")
-    try:
-        offset_hours = int(timezone_value)
-    except (TypeError, ValueError):
-        offset_hours = 8
-    offset = f"{offset_hours:+03d}:00"
-
-    for category in payload.get("list") or []:
-        for item in category.get("list") or []:
-            title = re.sub(r"<[^>]+>", "", str(item.get("title") or ""))
-            # 版本号左侧不能紧挨数字或点、右侧不能紧挨数字，避免 7.1 命中
-            # 17.1；同时允许公告标题写完整版本号（如 7.1.0）。
-            version_pattern = rf"(?<![\d.]){re.escape(short_version)}(?!\d)"
-            if re.search(version_pattern, title) is None:
-                continue
-            if "更新说明" not in title and "更新公告" not in title:
-                continue
-            start = str(item.get("start_time") or "")
-            if start:
-                return start.replace(" ", "T") + offset
-    return ""
-
-
-def fetch_official_release_at(game: str, version: str) -> str:
-    """抓官方公告里的版本更新时间；失败或找不到时返回空。
-
-    只在主抓取完成后 best-effort 调用：公告接口慢或不可达时，
-    只丢发行时间，绝不影响链接与版本。
-    """
-    short_version = ".".join(version.split(".")[:2])
-    key = (game, short_version)
-    with _official_release_lock:
-        if key in _official_release_cache:
-            return _official_release_cache[key]
-
-    spec = ANNOUNCEMENT_SOURCES.get(game)
-    result = ""
-    fetched = False
-    if spec is not None:
-        url = spec["api"] + "?" + urlencode(spec["params"])
-        try:
-            res = get_with_retry(f"{game} 公告", url, timeout=8, max_retries=1)
-            payload = (res.json() or {}).get("data") or {}
-            result = parse_announcement_release(payload, short_version)
-            fetched = True
-        except Exception as e:  # 公告接口不可用时只保留构建时间
-            print(f"警告: {game} 更新公告抓取失败: {e}")
-
-    # 请求失败不缓存，否则共享同一公告的第二个来源（例如原神失败后的云·原神）
-    # 会直接拿到空值，连补抓的机会都没有。成功但没找到匹配公告才值得缓存。
-    if fetched:
-        with _official_release_lock:
-            _official_release_cache[key] = result
-    return result
-
-
-def attach_official_releases(
-    results: Sequence[SourceResult], *, budget: float | None = None
-) -> list[SourceResult]:
-    """主抓取完成后，在独立预算内 best-effort 补上米哈游系的官方发行时间。"""
-    specs = {spec.name: spec for spec in REDIRECT_SOURCES}
-    updated: list[SourceResult] = []
-    previous_deadline = active_deadline()
-    if budget is not None:
-        set_active_deadline(time.monotonic() + max(0.0, float(budget)))
-    try:
-        for result in results:
-            spec = specs.get(result.name)
-            if not result.ok or spec is None or not spec.announcement_game:
-                updated.append(result)
-                continue
-
-            released = fetch_official_release_at(spec.announcement_game, result.version)
-            updated.append(replace(result, released_at=released) if released else result)
-        return updated
-    finally:
-        set_active_deadline(previous_deadline)
 
 
 def fetch_miyoushe() -> SourceResult:
@@ -675,145 +378,9 @@ def fetch_miyoushe() -> SourceResult:
         return SourceResult(name=name, ok=False, message=f"{name} 数据解析报错: {e}")
 
 
-def fetch_redirect_source(spec: RedirectSource) -> SourceResult:
-    try:
-        res = get_with_retry(
-            spec.name,
-            spec.api,
-            allow_redirects=False,
-            require_location=True,
-            max_retries=spec.retries,
-            verify=spec.verify,
-        )
-    except (requests.exceptions.RequestException, MissingLocationError, SourceTimeoutError) as e:
-        return SourceResult(name=spec.name, ok=False, message=f"{spec.name} 抓取报错: {e}")
-
-    real_url = res.headers["Location"]
-    filename = real_url.split("/")[-1].split("?")[0]
-
-    match = re.search(spec.version_pattern, real_url)
-    if not match:
-        return SourceResult(
-            name=spec.name,
-            ok=False,
-            message=f"{spec.name} 版本号解析失败: {real_url}",
-        )
-
-    version = match.group(1)
-    if spec.version_transform is not None:
-        version = spec.version_transform(version)
-
-    pattern = spec.version_validate or ANCHORED_VERSION_PATTERNS.get(spec.name)
-    if pattern and not valid_version(version, pattern):
-        return SourceResult(
-            name=spec.name,
-            ok=False,
-            message=f"{spec.name} 版本号格式不符预期（{pattern}）: {version}",
-        )
-
-    built_at = mihoyo_released_at(real_url)
-
-    return SourceResult(
-        name=spec.name,
-        ok=True,
-        version=version,
-        url=spec.url_override or real_url,
-        reference=filename,
-        reference_label=spec.reference_label,
-        fetched_at=now_iso(),
-        built_at=built_at,
-        message=f"{spec.name} 抓取成功: v{version}",
-    )
-
-
-def fetch_kuaibao() -> SourceResult:
-    name = "好游快爆"
-    try:
-        res = get_with_retry(name, KUAIBAO_API, allow_redirects=False, require_location=True)
-    except (requests.exceptions.RequestException, MissingLocationError, SourceTimeoutError) as e:
-        return SourceResult(name=name, ok=False, message=f"{name} 抓取报错: {e}")
-
-    real_url = res.headers["Location"]
-    filename = real_url.split("/")[-1].split("?")[0]
-
-    match = re.search(r"HYKB(\d{6})", real_url)
-    if not match:
-        return SourceResult(
-            name=name,
-            ok=False,
-            message=f"{name} 版本号解析失败: {real_url}",
-        )
-
-    # 文件名里的 HYKB 后 6 位数字还原成 x.y.z.build，便于 Obtainium 比较版本
-    digits = match.group(1)
-    version = f"{digits[0]}.{digits[1]}.{digits[2]}.{digits[3:]}"
-    if not valid_version(version, ANCHORED_VERSION_PATTERNS[name]):
-        return SourceResult(
-            name=name,
-            ok=False,
-            message=f"{name} 版本号格式不符预期: {version}",
-        )
-
-    return SourceResult(
-        name=name,
-        ok=True,
-        version=version,
-        url=real_url,
-        reference=filename,
-        fetched_at=now_iso(),
-        built_at=kuaibao_released_at(filename),
-        message=f"{name} 抓取成功: v{version}",
-    )
-
-
-def fetch_chelper() -> SourceResult:
-    name = "CHelper"
-    try:
-        changelog = fetch_page(
-            CHELPER_CHANGELOG_URL,
-            name="CHelper",
-            timeout=15,
-            max_retries=2,
-        )
-
-        version = parse_chelper_changelog(changelog)
-        released_at = parse_chelper_release_date(changelog) if version else ""
-        if not version:
-            notes = fetch_page(
-                CHELPER_RELEASE_NOTES_URL,
-                name="CHelper",
-                timeout=15,
-                max_retries=2,
-            )
-            version = parse_chelper_release_notes(notes)
-
-        if not version:
-            return SourceResult(name=name, ok=False, message=f"{name} 版本号解析失败")
-
-        return SourceResult(
-            name=name,
-            ok=True,
-            version=version,
-            url=CHELPER_DOWNLOAD_URL,
-            reference="chelper",
-            reference_label="识别标识",
-            fetched_at=now_iso(),
-            released_at=released_at,
-            message=f"{name} 网页抓取成功: v{version}",
-        )
-    except Exception as e:
-        return SourceResult(name=name, ok=False, message=f"{name} 网页抓取报错: {e}")
-
-
 def build_sources() -> list[tuple[str, Callable[[], SourceResult]]]:
     """按页面输出顺序返回所有来源。"""
-    sources: list[tuple[str, Callable[[], SourceResult]]] = [("米游社", fetch_miyoushe)]
-    sources += [
-        (spec.name, partial(fetch_redirect_source, spec)) for spec in REDIRECT_SOURCES
-    ]
-    sources.append(("好游快爆", fetch_kuaibao))
-    sources.append(("CHelper", fetch_chelper))
-    return sources
+    return [("米游社", fetch_miyoushe)]
 
 
 def _run_source(name: str, fetcher: Callable[[], SourceResult]) -> SourceResult:
@@ -1206,7 +773,7 @@ def merge_with_last_good(
 
     for result in results:
         if result.ok:
-            # 公告接口偶发失败时，同一版本沿用状态文件里的发行/构建时间，
+            # 补充时间抓取失败时，同一版本沿用状态文件里的发行/构建时间，
             # 避免页面因为一次网络抖动而丢掉日期；版本不同则不沿用。
             entry = entries.get(result.name)
             if isinstance(entry, Mapping) and str(entry.get("version") or "") == result.version:
@@ -1293,8 +860,6 @@ def run(args: argparse.Namespace) -> int:
     status_path = Path(args.status)
 
     results = fetch_all(jobs=normalize_jobs(args.jobs), deadline=normalize_budget(args.budget))
-    # 公告接口只用来补「发行时间」，放在主抓取之后，失败也不影响链接与版本
-    results = attach_official_releases(results, budget=ANNOUNCEMENT_BUDGET)
     for result in results:
         print(result.message)
 

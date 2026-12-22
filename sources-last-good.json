@@ -1,6 +1,6 @@
 {
   "_version": 2,
-  "updated_at": "2026-12-22T03:28:04+00:00",
+  "updated_at": "2026-12-22T22:06:02+08:00",
   "entries": {
     "米游社": {
       "version": "2.121.0",
@@ -9,78 +9,6 @@
       "reference_label": "文件名参考",
       "fetched_at": "2026-12-18T01:35:59+00:00",
       "released_at": "",
-      "built_at": ""
-    },
-    "原神": {
-      "version": "7.3.0",
-      "url": "https://autopatchcn.yuanshen.com/client_app/download/Android/20261208104656_bcIiefE5lozw3vdk/mihoyo/yuanshen_7.3.0.apk",
-      "reference": "yuanshen_7.3.0.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:00+00:00",
-      "released_at": "2026-12-16T07:00:00+08:00",
-      "built_at": "2026-12-08T10:46:56+08:00"
-    },
-    "云·原神": {
-      "version": "7.3.0",
-      "url": "https://autopatchcn.yuanshen.com/client_app/download/cloudgame/android/20261204160550_oxY4FaAKzfTA9OPA/cyydweb/yscloud_7.3.0.apk",
-      "reference": "yscloud_7.3.0.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:01+00:00",
-      "released_at": "2026-12-16T07:00:00+08:00",
-      "built_at": "2026-12-04T16:05:50+08:00"
-    },
-    "云·星穹铁道": {
-      "version": "4.7.0",
-      "url": "https://autopatchcn.bhsr.com/client/cn/20261028165121_nxuJ8t4L4hRsyMlO/gw_An_C/StarRailCloud_4.7.0.apk",
-      "reference": "StarRailCloud_4.7.0.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:02+00:00",
-      "released_at": "2026-11-11T07:00:00+08:00",
-      "built_at": "2026-10-28T16:51:21+08:00"
-    },
-    "云·绝区零": {
-      "version": "3.4",
-      "url": "https://autopatchcn.juequling.com/package_download/op/client_app/download/20261119174538_Q21oKOjIEbNLJIn8/cweb_C/ZenlessZoneZeroCloud_3.4.apk",
-      "reference": "ZenlessZoneZeroCloud_3.4.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:03+00:00",
-      "released_at": "2026-12-02T06:00:00+08:00",
-      "built_at": "2026-11-19T17:45:38+08:00"
-    },
-    "植物大战僵尸2": {
-      "version": "4.3.2",
-      "url": "https://pvz2apk-cdn.hrgame.com.cn/432754/lsw/baokai_4.3.2_1925_754_dj2.0-4.0.1.apk",
-      "reference": "baokai_4.3.2_1925_754_dj2.0-4.0.1.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:04+00:00",
-      "released_at": "",
-      "built_at": ""
-    },
-    "TapTap": {
-      "version": "2.96.18-rel#104200",
-      "url": "https://d.taptap.cn/latest/seo-bing#taptap_fake.apk",
-      "reference": "taptap_2.96.18-rel.104200.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-18T01:36:05+00:00",
-      "released_at": "",
-      "built_at": ""
-    },
-    "好游快爆": {
-      "version": "1.5.8.307",
-      "url": "https://d.3839app.net/video/hykb/HYKB15830720261221wap1.apk",
-      "reference": "HYKB15830720261221wap1.apk",
-      "reference_label": "文件名参考",
-      "fetched_at": "2026-12-22T03:24:13+00:00",
-      "released_at": "",
-      "built_at": "2026-12-21"
-    },
-    "CHelper": {
-      "version": "26.3.0",
-      "url": "https://www.yanceymc.cn/api/chelper/CHelper-latest.apk",
-      "reference": "chelper",
-      "reference_label": "识别标识",
-      "fetched_at": "2026-12-18T01:36:07+00:00",
-      "released_at": "2026-11-29",
       "built_at": ""
     }
   }

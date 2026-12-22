@@ -14,12 +14,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import update_source as us
 
-YUANSHEN_LOCATION = (
-    "https://autopatchcn.yuanshen.com/client_app/download/Android/"
-    "20260803155301_dVPuDB44YQg4Wkwy/mihoyo/yuanshen_7.0.0.apk"
-)
-
-
 class FakeResponse:
     def __init__(self, *, status_code=200, headers=None, payload=None):
         self.status_code = status_code
@@ -62,18 +56,6 @@ def fake_session(monkeypatch):
     return install
 
 
-def redirect_source(name):
-    return next(spec for spec in us.REDIRECT_SOURCES if spec.name == name)
-
-
-def patch_location(monkeypatch, location):
-    monkeypatch.setattr(
-        us,
-        "get_with_retry",
-        lambda *args, **kwargs: FakeResponse(headers={"Location": location}),
-    )
-
-
 def sample_result(name="米游社", version="2.115.0", url="https://example.com/a.apk"):
     return us.SourceResult(
         name=name,
@@ -112,311 +94,19 @@ def run_args(tmp_path, *extra):
 # --- 解析与渲染 ---------------------------------------------------------
 
 
-def test_redirect_source_parses_version_and_reference(monkeypatch):
-    patch_location(monkeypatch, YUANSHEN_LOCATION)
-
-    result = us.fetch_redirect_source(redirect_source("原神"))
-
-    assert result.ok
-    assert result.version == "7.0.0"
-    assert result.url == YUANSHEN_LOCATION
-    assert result.reference == "yuanshen_7.0.0.apk"
-    assert result.fetched_at
-    assert result.released_at == ""
-    # 链接里带 20260803155301，按北京时间解析为构建时间
-    assert result.built_at == "2026-08-03T15:53:01+08:00"
-    assert us.render_line(result) == (
-        f'    <p data-source="原神" data-fetched-at="{result.fetched_at}">原神: '
-        f'<a href="{YUANSHEN_LOCATION}">v7.0.0</a> '
-        "(文件名参考: yuanshen_7.0.0.apk) 构建: 2026-08-03 15:53:01</p>"
-    )
-
-
-def test_attach_official_releases_sets_release_time(monkeypatch):
-    monkeypatch.setattr(
-        us,
-        "fetch_official_release_at",
-        lambda game, version: "2026-09-23T07:00:00+08:00",
-    )
-    result = us.SourceResult(
-        name="原神",
-        ok=True,
-        version="7.0.0",
-        url=YUANSHEN_LOCATION,
-        built_at="2026-08-03T15:53:01+08:00",
-    )
-
-    updated = us.attach_official_releases([result])
-
-    assert updated[0].released_at == "2026-09-23T07:00:00+08:00"
-    assert updated[0].built_at == "2026-08-03T15:53:01+08:00"
-    line = us.render_line(updated[0])
-    assert " 发行: 2026-09-23 07:00:00" in line
-    assert " 构建: 2026-08-03 15:53:01" in line
-
-
-def test_attach_official_releases_keeps_result_when_unavailable(monkeypatch):
-    monkeypatch.setattr(us, "fetch_official_release_at", lambda game, version: "")
-    result = us.SourceResult(
-        name="原神",
-        ok=True,
-        version="7.0.0",
-        built_at="2026-08-03T15:53:01+08:00",
-    )
-
-    updated = us.attach_official_releases([result])
-
-    assert updated[0].released_at == ""
-    assert updated[0].built_at == "2026-08-03T15:53:01+08:00"
-
-
-def test_attach_official_releases_runs_in_its_own_budget(monkeypatch):
-    seen = {}
-    result = us.SourceResult(name="原神", ok=True, version="7.0.0")
-
-    def fake_fetch(game, version):
-        seen["deadline"] = us.active_deadline()
-        return ""
-
-    monkeypatch.setattr(us, "fetch_official_release_at", fake_fetch)
-    us.set_active_deadline(None)
-    before = time.monotonic()
-    us.attach_official_releases([result], budget=5)
-    after = time.monotonic()
-
-    assert seen["deadline"] is not None
-    assert before + 5 <= seen["deadline"] <= after + 5
-    # 公告补抓的临时预算不能泄漏给调用方后续的抓取
-    assert us.active_deadline() is None
-
-
-def test_pvz2_uses_its_own_version_pattern(monkeypatch):
-    patch_location(
-        monkeypatch,
-        "https://pvz2apk-cdn.hrgame.com.cn/423/baokai_4.2.3_1856_664_dj2.0-4.0.0.apk",
-    )
-
-    result = us.fetch_redirect_source(redirect_source("植物大战僵尸2"))
-
-    assert result.ok
-    assert result.version == "4.2.3"
-    # 链接里没有日期，不能凭空造一个
-    assert result.released_at == ""
-    assert result.built_at == ""
-
-
-def test_mihoyo_released_at_reads_the_build_timestamp():
-    released = us.mihoyo_released_at(
-        "https://autopatchcn.yuanshen.com/client_app/download/Android/"
-        "20260915143557_znpK0stDcvvXlIk8/mihoyo/yuanshen_7.1.0.apk"
-    )
-
-    assert released == "2026-09-15T14:35:57+08:00"
-    assert us.released_date(released) == "2026-09-15"
-
-
-def test_mihoyo_released_at_returns_empty_without_a_timestamp():
-    assert us.mihoyo_released_at(
-        "https://pvz2apk-cdn.hrgame.com.cn/423/baokai_4.2.3_1856_664_dj2.0-4.0.0.apk"
-    ) == ""
-
-
-def test_kuaibao_released_at_reads_the_filename_date():
-    assert us.kuaibao_released_at("HYKB15820420260819wap1.apk") == "2026-08-19"
-    assert us.kuaibao_released_at("HYKB158204wap1.apk") == ""
-
-
-def test_parse_announcement_release_matches_update_announcement():
-    payload = {
-        "timezone": 8,
-        "list": [
-            {
-                "list": [
-                    {"title": "7.1版本活动", "start_time": "2026-09-12 21:15:00"},
-                    {"title": "「往冥府的安魂歌」7.1版本更新说明", "start_time": "2026-09-23 07:00:00"},
-                ]
-            }
-        ],
-    }
-
-    assert us.parse_announcement_release(payload, "7.1") == "2026-09-23T07:00:00+08:00"
-
-
-def test_parse_announcement_release_returns_empty_without_a_match():
-    payload = {"timezone": 8, "list": [{"list": [{"title": "7.1版本活动", "start_time": "2026-09-12 21:15:00"}]}]}
-
-    assert us.parse_announcement_release(payload, "7.1") == ""
-    assert us.parse_announcement_release({}, "7.1") == ""
-
-
-def test_parse_announcement_release_strips_html_titles():
-    payload = {
-        "timezone": 8,
-        "list": [
-            {
-                "list": [
-                    {
-                        "title": '<p style="white-space: pre-wrap;">3.3版本「重返天空的旅程」更新公告</p>',
-                        "start_time": "2026-10-21 06:00:00",
-                    }
-                ]
-            }
-        ],
-    }
-
-    assert us.parse_announcement_release(payload, "3.3") == "2026-10-21T06:00:00+08:00"
-
-
-def _announcement_payload(*titles):
-    return {
-        "timezone": 8,
-        "list": [
-            {
-                "list": [
-                    {"title": title, "start_time": "2026-09-23 07:00:00"}
-                    for title in titles
-                ]
-            }
-        ],
-    }
-
-
-def test_parse_announcement_release_respects_version_boundaries():
-    assert us.parse_announcement_release(
-        _announcement_payload("17.1版本更新说明", "7.10版本更新说明"), "7.1"
-    ) == ""
-    assert us.parse_announcement_release(
-        _announcement_payload("「新版本」7.1.0版本更新说明"), "7.1"
-    ) == "2026-09-23T07:00:00+08:00"
-
-
-def test_official_release_failure_is_not_cached(monkeypatch):
-    class GoodResponse:
-        def json(self):
-            return {"data": _announcement_payload("7.1版本更新说明")}
-
-    calls = []
-
-    def fake_get_with_retry(name, url, **kwargs):
-        calls.append(name)
-        if len(calls) == 1:
-            raise us.SourceTimeoutError("第一次超时")
-        return GoodResponse()
-
-    monkeypatch.setattr(us, "_official_release_cache", {})
-    monkeypatch.setattr(us, "get_with_retry", fake_get_with_retry)
-
-    assert us.fetch_official_release_at("hk4e", "7.1.0") == ""
-    assert us.fetch_official_release_at("hk4e", "7.1.0") == "2026-09-23T07:00:00+08:00"
-    # 成功的结果照常复用；只有失败不写入缓存
-    assert us.fetch_official_release_at("hk4e", "7.1.0") == "2026-09-23T07:00:00+08:00"
-    assert len(calls) == 2
-
-
-def test_taptap_rewrites_version_and_download_url(monkeypatch):
-    patch_location(
-        monkeypatch,
-        "https://d.taptap.cn/latest/taptap_2.96.10-rel.100000.apk",
-    )
-
-    result = us.fetch_redirect_source(redirect_source("TapTap"))
-
-    assert result.ok
-    assert result.version == "2.96.10-rel#100000"
-    assert result.url == "https://d.taptap.cn/latest/seo-bing#taptap_fake.apk"
-    assert result.reference == "taptap_2.96.10-rel.100000.apk"
-
-
-def test_unparsable_version_is_reported_as_failure(monkeypatch):
-    patch_location(monkeypatch, "https://example.com/download/unknown-build.zip")
-
-    result = us.fetch_redirect_source(redirect_source("原神"))
-
-    assert not result.ok
-    assert "版本号解析失败" in result.message
-
-
-def test_malformed_version_is_rejected_instead_of_rendered(monkeypatch):
-    """P2-2：正则能匹配但格式不符预期时，必须判失败而不是渲染残缺值。"""
-    patch_location(monkeypatch, "https://example.com/download/yuanshen_7.0.apk")
-
-    result = us.fetch_redirect_source(redirect_source("原神"))
-
-    assert not result.ok
-    assert "版本号格式不符预期" in result.message
-
-
-def test_version_validate_field_overrides_the_default_pattern(monkeypatch):
-    spec = us.RedirectSource(
-        "测试来源",
-        "https://example.com/api",
-        version_pattern=r"_([\d\.]+)\.apk",
-        version_validate=r"\d+\.\d+\.\d+\.\d+",
-    )
-    patch_location(monkeypatch, "https://example.com/download/app_1.2.3.apk")
-
-    result = us.fetch_redirect_source(spec)
-
-    assert not result.ok
-    assert "版本号格式不符预期" in result.message
-
-
-def test_valid_version_requires_a_full_match():
-    assert us.valid_version("7.0.0", r"\d+\.\d+\.\d+")
-    assert us.valid_version("3.2", r"\d+(\.\d+){0,2}")
-    assert not us.valid_version("7.0", r"\d+\.\d+\.\d+")
-    assert not us.valid_version("7.0.0-beta", r"\d+\.\d+\.\d+")
-    assert not us.valid_version("", r"\d+")
-
-
-def test_missing_location_is_reported_as_failure(monkeypatch):
-    def raise_missing(*args, **kwargs):
-        raise us.MissingLocationError("响应缺少 Location 跳转链接")
-
-    monkeypatch.setattr(us, "get_with_retry", raise_missing)
-
-    result = us.fetch_redirect_source(redirect_source("云·原神"))
-
-    assert not result.ok
-    assert "抓取报错" in result.message
-
-
-@pytest.mark.parametrize(
-    "fetcher",
-    [
-        us.fetch_miyoushe,
-        lambda: us.fetch_redirect_source(redirect_source("原神")),
-        us.fetch_kuaibao,
-        us.fetch_chelper,
-    ],
-    ids=["米游社", "原神", "好游快爆", "CHelper"],
-)
-def test_budget_timeout_is_reported_as_fetch_error_not_parse_error(monkeypatch, fetcher):
+def test_budget_timeout_is_reported_as_fetch_error_not_parse_error(monkeypatch):
     def raise_timeout(*args, **kwargs):
         raise us.SourceTimeoutError("超出本轮总预算")
 
     monkeypatch.setattr(us, "get_with_retry", raise_timeout)
 
-    result = fetcher()
+    result = us.fetch_miyoushe()
 
     assert not result.ok
     assert "抓取报错" in result.message
     assert "超出本轮总预算" in result.message
     assert "未知报错" not in result.message
     assert "解析报错" not in result.message
-
-
-def test_kuaibao_builds_four_part_version(monkeypatch):
-    filename = "HYKB15820420260819wap1.apk"
-    patch_location(monkeypatch, f"https://d.3839app.net/video/hykb/{filename}")
-
-    result = us.fetch_kuaibao()
-
-    assert result.ok
-    assert result.version == "1.5.8.204"
-    assert result.reference == filename
-    assert result.released_at == ""
-    assert result.built_at == "2026-08-19"
 
 
 def test_miyoushe_builds_download_url_from_api_version(monkeypatch):
@@ -446,110 +136,6 @@ def test_miyoushe_empty_payload_is_failure(monkeypatch):
 
     assert not result.ok
     assert "响应异常" in result.message
-
-
-def test_chelper_prefers_changelog_version(monkeypatch):
-    changelog = (
-        "v26.1.0 20260828 1. 增加若干功能\n"
-        "v26.0.9 20260718 2. 修改若干问题\n"
-    )
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: changelog)
-
-    result = us.fetch_chelper()
-
-    assert result.ok
-    assert result.version == "26.1.0"
-    assert result.released_at == "2026-08-28"
-    assert result.reference_label == "识别标识"
-    assert us.render_line(result).endswith(
-        "(识别标识: chelper) 发行: 2026-08-28</p>"
-    )
-
-
-def test_parse_chelper_release_date_reads_the_version_line():
-    markdown = "v26.1.0 20260828 1. 增加\nv26.0.9 20260718 2. 修改\n"
-
-    assert us.parse_chelper_release_date(markdown) == "2026-08-28"
-
-
-def test_parse_chelper_release_date_returns_empty_without_a_date():
-    assert us.parse_chelper_release_date("v26.1.0 1. 增加") == ""
-    assert us.parse_chelper_release_date("没有版本行") == ""
-
-
-def test_chelper_latest_version_without_date_does_not_borrow_an_old_one(monkeypatch):
-    changelog = "v26.2.0 1. 最新版暂未写日期\nv26.1.0 20260828 2. 旧版本\n"
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: changelog)
-
-    result = us.fetch_chelper()
-
-    assert result.ok
-    assert result.version == "26.2.0"
-    assert result.released_at == ""
-
-
-def test_chelper_falls_back_to_release_notes(monkeypatch):
-    pages = {
-        us.CHELPER_CHANGELOG_URL: "暂无版本号",
-        us.CHELPER_RELEASE_NOTES_URL:
-            "<html><head></head><body><h2>v1.2.3</h2></body></html>",
-    }
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: pages[url])
-
-    result = us.fetch_chelper()
-
-    assert result.ok
-    assert result.version == "1.2.3"
-    # 更新日志页里没有日期，不能凭空造一个
-    assert result.released_at == ""
-
-
-def test_chelper_without_any_version_is_failure(monkeypatch):
-    monkeypatch.setattr(us, "fetch_page", lambda url, **kwargs: "no version here")
-
-    result = us.fetch_chelper()
-
-    assert not result.ok
-    assert "版本号解析失败" in result.message
-
-
-def test_fetch_page_tls_error_fails_without_disabling_verification(monkeypatch):
-    """证书校验失败直接报错，不能自动关闭校验后再发一次请求。"""
-    calls = []
-
-    def fake_get(name, url, **kwargs):
-        calls.append(kwargs.get("verify"))
-        raise requests.exceptions.SSLError("certificate verify failed")
-
-    monkeypatch.setattr(us, "get_with_retry", fake_get)
-
-    with pytest.raises(requests.exceptions.SSLError):
-        us.fetch_page("https://example.com/x", name="测试", verify=True)
-
-    assert calls == [True]
-
-
-def test_chelper_tls_error_is_reported_as_source_failure(monkeypatch):
-    def fake_fetch_page(url, **kwargs):
-        raise requests.exceptions.SSLError("certificate verify failed")
-
-    monkeypatch.setattr(us, "fetch_page", fake_fetch_page)
-
-    result = us.fetch_chelper()
-
-    assert not result.ok
-    assert "CHelper 网页抓取报错" in result.message
-    assert "certificate verify failed" in result.message
-
-
-def test_fetch_page_does_not_downgrade_when_verify_already_disabled(monkeypatch):
-    def fake_get(name, url, **kwargs):
-        raise requests.exceptions.SSLError("certificate verify failed")
-
-    monkeypatch.setattr(us, "get_with_retry", fake_get)
-
-    with pytest.raises(requests.exceptions.SSLError):
-        us.fetch_page("https://example.com/x", name="测试", verify=False)
 
 
 def test_render_page_keeps_obtainium_compatible_layout():
@@ -932,17 +518,7 @@ def test_is_retryable_error_classification():
 def test_build_sources_covers_every_app():
     names = [name for name, _ in us.build_sources()]
 
-    assert names == [
-        "米游社",
-        "原神",
-        "云·原神",
-        "云·星穹铁道",
-        "云·绝区零",
-        "植物大战僵尸2",
-        "TapTap",
-        "好游快爆",
-        "CHelper",
-    ]
+    assert names == ["米游社"]
 
 
 # --- 状态文件与降级 -----------------------------------------------------
