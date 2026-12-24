@@ -1,4 +1,4 @@
-# obtainium-sources
+# obtainium-relay
 
 自动抓取米游社安卓版的最新版本信息，生成 [Obtainium](https://obtainium.imranr.com/) 自定义源页面（`index.html`）。
 
@@ -91,6 +91,12 @@ python -m pytest -q
 ```
 
 ## 在 Obtainium 中使用
+
+自定义源地址：
+
+```text
+https://raw.githubusercontent.com/KirinBunnY/obtainium-relay/main/index.html
+```
 
 1. 打开 Obtainium，进入“添加应用”；
 2. 选择自定义源（Custom），填入本仓库 `index.html` 的在线地址（GitHub Pages 或 raw 链接均可）；
